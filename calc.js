@@ -49,24 +49,36 @@ export function balePrice(purchase) {
  * - Lager (oöppnade + öppnade men oanvända balar), stockMode:
  *     "none"  – lagret räknas inte i saldot, visas bara som värde per betalare (inStock / stockValue)
  *     "equal" – hela inköpet räknas direkt; lagret delas lika per aktiv häst tills balarna används
- *     "eaten" – som "equal" men delas efter vad hästarna ätit hittills
+ *     "eaten" – som "equal" men delas efter vad hästarna ätit de senaste `shareDays` dagarna (räknat från `today`);
+ *               har inget ätits då används allt som ätits, och annars lika per aktiv häst
+ * - Betalningar (swish) mellan ägare: den som betalat får beloppet tillgodo, mottagaren dras.
  */
-export function computeBalances({ owners, horses, purchases, bales, feedings }, { stockMode = "none" } = {}) {
+export function computeBalances({ owners, horses, purchases, bales, feedings, payments = [] }, { stockMode = "none", today = null, shareDays = 30 } = {}) {
   const horseById = Object.fromEntries(horses.map((h) => [h.id, h]));
   const purchaseById = Object.fromEntries(purchases.map((p) => [p.id, p]));
 
   const kgByBale = {}; // baleId -> { total, byHorse: {horseId: kg} }
   const kgByHorse = {};
+  const kgByHorseRecent = {};
+  let since = null;
+  if (today) {
+    const d = new Date(today + "T12:00:00Z");
+    d.setUTCDate(d.getUTCDate() - (shareDays - 1));
+    since = d.toISOString().slice(0, 10);
+  }
   for (const f of feedings) {
     const kg = num(f.kg);
     if (kg <= 0 || !f.bale_id) continue;
     const b = (kgByBale[f.bale_id] ??= { total: 0, byHorse: {} });
     b.total += kg;
     b.byHorse[f.horse_id] = (b.byHorse[f.horse_id] ?? 0) + kg;
-    if (horseById[f.horse_id]) kgByHorse[f.horse_id] = (kgByHorse[f.horse_id] ?? 0) + kg;
+    if (horseById[f.horse_id]) {
+      kgByHorse[f.horse_id] = (kgByHorse[f.horse_id] ?? 0) + kg;
+      if (since && f.date >= since && f.date <= today) kgByHorseRecent[f.horse_id] = (kgByHorseRecent[f.horse_id] ?? 0) + kg;
+    }
   }
 
-  const row = () => ({ paid: 0, cost: 0, stockCost: 0, inStock: 0 });
+  const row = () => ({ paid: 0, cost: 0, stockCost: 0, inStock: 0, sent: 0, received: 0 });
   const byOwner = Object.fromEntries(owners.map((o) => [o.id, row()]));
   const get = (id) => (byOwner[id] ??= row());
   const costByHorse = {};
@@ -100,10 +112,13 @@ export function computeBalances({ owners, horses, purchases, bales, feedings }, 
     stockValue += value;
   }
 
-  // Andelar för lagret: efter ätet hittills, annars lika per aktiv häst
-  const totalKg = Object.values(kgByHorse).reduce((s, x) => s + x, 0);
+  // Andelar för lagret: efter ätet senaste perioden, annars allt ätet, annars lika per aktiv häst
+  const sum = (o) => Object.values(o).reduce((s, x) => s + x, 0);
+  const basis = sum(kgByHorseRecent) > 0 ? kgByHorseRecent : kgByHorse;
+  const shareBasis = sum(kgByHorseRecent) > 0 ? "recent" : sum(kgByHorse) > 0 ? "all" : "equal";
+  const totalKg = sum(basis);
   let shares = {};
-  if (stockMode === "eaten" && totalKg > 0) for (const [h, kg] of Object.entries(kgByHorse)) shares[h] = kg / totalKg;
+  if (stockMode === "eaten" && totalKg > 0) for (const [h, kg] of Object.entries(basis)) shares[h] = kg / totalKg;
   else {
     const act = horses.filter((h) => h.active !== false);
     for (const h of act) shares[h.id] = 1 / act.length;
@@ -120,11 +135,24 @@ export function computeBalances({ owners, horses, purchases, bales, feedings }, 
     }
   }
 
+  for (const p of payments) {
+    const amt = num(p.amount);
+    if (amt <= 0) continue;
+    get(p.from_owner).sent += amt;
+    get(p.to_owner).received += amt;
+  }
+
   const result = owners.map((o) => {
     const r = byOwner[o.id] ?? row();
-    return { owner: o, paid: r.paid, cost: r.cost, stockCost: r.stockCost, balance: r.paid - r.cost - r.stockCost, inStock: r.inStock };
+    return {
+      owner: o, paid: r.paid, cost: r.cost, stockCost: r.stockCost, inStock: r.inStock, sent: r.sent, received: r.received,
+      balance: r.paid - r.cost - r.stockCost + r.sent - r.received,
+    };
   });
-  return { owners: result, costByHorse, stockByHorse, stockValue, stockShares: stockAllocated ? shares : {}, transfers: settle(result) };
+  return {
+    owners: result, costByHorse, stockByHorse, stockValue, transfers: settle(result),
+    stockShares: stockAllocated ? shares : {}, shareBasis: stockMode === "eaten" ? shareBasis : "equal", shareDays,
+  };
 }
 
 /** Färre överföringar: den som är skyldig mest betalar den som har mest till godo. */

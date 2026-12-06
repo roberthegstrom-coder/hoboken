@@ -58,9 +58,18 @@ function confirmClick(btn, label = "Säker?") {
 }
 
 const must = ({ error, data }) => { if (error) throw error; return data; };
+const isNetErr = (e) => /fetch|network|load failed|timed? ?out/i.test(e?.message || String(e));
 
 // ---------- data ----------
-const state = { owners: [], horses: [], purchases: [], bales: [], feedings: [], loaded: false };
+const state = { owners: [], horses: [], purchases: [], bales: [], feedings: [], payments: [], loaded: false, offlineSince: null };
+
+// Utan nät: senast hämtade data sparas i telefonen, och nya utfodringar köas tills nätet är tillbaka.
+const CACHE_KEY = "hb_cache";
+const QUEUE_KEY = "hb_queue";
+const readJSON = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const writeJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const queue = () => readJSON(QUEUE_KEY, []);
+const queuedRows = () => queue().flatMap((q, qi) => q.rows.map((r, i) => ({ ...r, id: `queued-${q.at}-${i}`, queued: true })));
 
 async function fetchAll(table, order) {
   const out = [];
@@ -74,15 +83,54 @@ async function fetchAll(table, order) {
 }
 
 async function load() {
-  const [owners, horses, purchases, bales, feedings] = await Promise.all([
-    fetchAll("owners", "name"),
-    fetchAll("horses", "name"),
-    fetchAll("purchases", "date"),
-    fetchAll("bales", "opened_date"),
-    fetchAll("feedings", "date"),
-  ]);
-  Object.assign(state, { owners, horses, purchases, bales, feedings, loaded: true });
+  try {
+    const [owners, horses, purchases, bales, feedings, payments] = await Promise.all([
+      fetchAll("owners", "name"),
+      fetchAll("horses", "name"),
+      fetchAll("purchases", "date"),
+      fetchAll("bales", "opened_date"),
+      fetchAll("feedings", "date"),
+      fetchAll("payments", "date"),
+    ]);
+    Object.assign(state, { owners, horses, purchases, bales, feedings: [...feedings, ...queuedRows()], payments, loaded: true, offlineSince: null });
+    writeJSON(CACHE_KEY, { at: new Date().toISOString(), owners, horses, purchases, bales, feedings, payments });
+  } catch (e) {
+    const c = readJSON(CACHE_KEY, null);
+    if (!isNetErr(e) || !c) throw e;
+    Object.assign(state, {
+      owners: c.owners, horses: c.horses, purchases: c.purchases, bales: c.bales, payments: c.payments || [],
+      feedings: [...c.feedings, ...queuedRows()], loaded: true, offlineSince: c.at,
+    });
+  }
 }
+
+// Skicka köade utfodringar när nätet finns
+let flushing = false;
+async function flushQueue() {
+  if (flushing || !queue().length) return;
+  flushing = true;
+  let sent = 0;
+  try {
+    for (const item of queue()) {
+      for (let i = 0; i < item.rows.length; i += 500) must(await db.from("feedings").insert(item.rows.slice(i, i + 500)));
+      writeJSON(QUEUE_KEY, queue().filter((q) => q.at !== item.at));
+      sent++;
+    }
+  } catch (e) {
+    if (!isNetErr(e)) { console.error(e); toast("Kunde inte skicka sparade utfodringar: " + friendlyError(e)); }
+  } finally {
+    flushing = false;
+  }
+  if (sent) { await load().catch(() => {}); render(); toast("Utfodringar som sparats utan nät är nu skickade"); }
+}
+window.addEventListener("online", () => flushQueue().then(() => load().then(render).catch(() => {})));
+
+const offlineBar = () => {
+  const n = queue().length;
+  if (!state.offlineSince && !n) return "";
+  const when = state.offlineSince ? new Date(state.offlineSince).toLocaleString("sv-SE", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+  return `<div class="msg warn" style="margin:0 0 12px">${state.offlineSince ? `Ingen kontakt – visar data från ${when}. ` : ""}${n ? `${n} utfodring${n === 1 ? "" : "ar"} sparade i telefonen skickas när nätet är tillbaka.` : ""}</div>`;
+};
 
 async function run(fn, okText) {
   try {
@@ -119,7 +167,7 @@ const loadTxt = (b, load) => {
 
 // ---------- sidor ----------
 function header(title, sub = "") {
-  return `<header class="top"><div><small>Höboken</small><h1>${esc(title)}</h1>${sub ? `<div class="muted">${sub}</div>` : ""}</div></header>`;
+  return `<header class="top"><div><small>Höboken</small><h1>${esc(title)}</h1>${sub ? `<div class="muted">${sub}</div>` : ""}</div></header>${offlineBar()}`;
 }
 
 function needSetup() {
@@ -195,12 +243,11 @@ function renderUtfodra() {
       <div style="margin-top:10px">
         ${left.length ? `<select id="newBalePurchase">${left.map((x) =>
             `<option value="${x.purchase.id}" data-left="${x.left}">${esc(x.purchase.note || "Inköp")} ${dateShort(x.purchase.date)} · ${x.left} kvar · ${kr(balePrice(x.purchase))}/bal</option>`).join("")}</select>
-            <div class="${form.showCount ? "open-row" : ""}" style="margin-top:8px">
+            <div style="margin-top:8px">
               <label><span class="label" style="color:#cfdcd5">Öppnad</span><input type="date" id="newBaleDate" value="${today()}" max="${today()}"></label>
-              ${form.showCount ? `<label><span class="label" style="color:#cfdcd5">Antal</span><input id="newBaleCount" inputmode="numeric" value="1" style="text-align:center"></label>` : ""}
             </div>
             <button class="light full" id="openBale" style="margin-top:8px">+ Ny bal öppnad</button>
-            ${form.showCount ? "" : `<button class="linkbtn" id="showCount">Öppnade ni flera balar samma dag?</button>`}`
+`
           : `<div class="muted">Inga oöppnade balar. Lägg in ett inköp under Inköp.</div>`}
       </div>
     </div>
@@ -244,28 +291,15 @@ function renderUtfodra() {
   updateSum();
 
   $("#openBale")?.addEventListener("click", () => {
-    const sel = $("#newBalePurchase");
-    const pid = sel.value;
-    const max = Number(sel.selectedOptions[0].dataset.left);
-    const n = $("#newBaleCount") ? Math.round(parseKg($("#newBaleCount").value)) : 1;
+    const pid = $("#newBalePurchase").value;
     const date = $("#newBaleDate").value || today();
-    if (!n) return toast("Ange antal balar");
     if (date > today()) return toast("Datumet kan inte vara i framtiden");
-    if (n > max) return toast(`Det finns bara ${max} kvar från det inköpet`);
     run(async () => {
-      const t0 = date === today() ? Date.now() : new Date(date + "T12:00:00").getTime();
-      const rows = Array.from({ length: n }, (_, i) => ({
-        purchase_id: pid,
-        status: "finished",
-        opened_date: date,
-        opened_at: new Date(t0 + i).toISOString(),
-      }));
-      const created = must(await db.from("bales").insert(rows).select());
+      const at = date === today() ? new Date() : new Date(date + "T12:00:00");
+      must(await db.from("bales").insert({ purchase_id: pid, status: "finished", opened_date: date, opened_at: at.toISOString() }));
       await normalizeOpen();
-      if (n > 1) { form.baleMode = "manual"; form.bales = created.map((b) => b.id); form.showBales = true; }
-      form.showCount = false;
       form.warn = null;
-    }, n === 1 ? "Ny bal öppnad" : `${n} balar öppnade`);
+    }, "Ny bal öppnad");
   });
 
   $("#cancelEdit")?.addEventListener("click", cancelEdit);
@@ -301,7 +335,6 @@ function renderUtfodra() {
   });
   $("#autoBales")?.addEventListener("click", () => { form.baleMode = "auto"; form.bales = []; form.showBales = false; form.warn = null; render(); });
   $("#showBales")?.addEventListener("click", () => { form.showBales = true; render(); });
-  $("#showCount")?.addEventListener("click", () => { form.showCount = true; render(); });
   $("#save").addEventListener("click", saveFeedings);
   bindUndo();
 }
@@ -389,10 +422,30 @@ async function saveFeedings() {
   btn.textContent = "Sparar…";
   const editDate = form.editDate;
   let inserted = [];
+  // Utan nät: köa ny loggning i telefonen (ändring av en dag kräver nät)
+  const queueIt = (skip = 0) => {
+    const at = Date.now();
+    const rest = rows.slice(skip);
+    writeJSON(QUEUE_KEY, [...queue(), { at, rows: rest }]);
+    state.feedings.push(...rest.map((r, i) => ({ ...r, id: `queued-${at}-${i}`, queued: true })));
+    form.lastSaved = {
+      undo: async () => {
+        writeJSON(QUEUE_KEY, queue().filter((q) => q.at !== at));
+        state.feedings = state.feedings.filter((f) => !String(f.id).startsWith(`queued-${at}-`));
+      },
+      text: `Sparat i telefonen (${days.length === 1 ? dateSv(days[0]) : `${days.length} dagar`}) – skickas när nätet är tillbaka.`,
+    };
+    Object.assign(form, { amounts: {}, warn: null });
+    toast("Ingen kontakt – sparat i telefonen");
+    render();
+  };
+  if (!editDate && (state.offlineSince || !navigator.onLine)) return queueIt();
+  let insertedCount = 0;
   const ok = await run(async () => {
     if (editDate) must(await db.from("feedings").delete().eq("date", editDate));
     for (let i = 0; i < rows.length; i += 500) {
       inserted.push(...must(await db.from("feedings").insert(rows.slice(i, i + 500)).select("id")));
+      insertedCount = inserted.length;
     }
     const ids = inserted.map((r) => r.id);
     const restore = editDate ? replacing.map(stripFeeding) : [];
@@ -403,7 +456,10 @@ async function saveFeedings() {
     Object.assign(form, { amounts: {}, warn: null, editDate: null });
     if (editDate) { form.from = form.to = today(); form.bales = []; form.baleMode = "auto"; form.showBales = false; }
   }, editDate ? "Ändringen är sparad" : "Sparat");
-  if (!ok) { btn.disabled = false; btn.textContent = "Spara"; }
+  if (!ok) {
+    if (!editDate && (state.offlineSince || !navigator.onLine)) return queueIt(insertedCount);
+    btn.disabled = false; btn.textContent = "Spara";
+  }
 }
 
 const stripFeeding = ({ date, meal, horse_id, kg, bale_id, feeder_id }) => ({ date, meal, horse_id, kg, bale_id, feeder_id });
@@ -438,6 +494,7 @@ function bindUndo() { $("#undo")?.addEventListener("click", undoLast); }
 async function undoLast() {
   const last = form.lastSaved;
   if (!last) return;
+  if (last.text.startsWith("Sparat i telefonen")) { await last.undo(); form.lastSaved = null; toast("Ångrat"); return render(); }
   await run(async () => { await last.undo(); form.lastSaved = null; }, "Ångrat");
 }
 
@@ -535,63 +592,91 @@ function bindExcel() {
 const STOCK_MODE = "eaten";
 
 function renderSaldo() {
-  const r = computeBalances(state, { stockMode: STOCK_MODE });
+  const r = computeBalances(state, { stockMode: STOCK_MODE, today: today() });
   const left = remainingBales(state.purchases, state.bales).filter((x) => x.left > 0);
   const stock = left.reduce((s, x) => s + x.left, 0);
   const recent = recentConsumption(state.feedings, today(), 7);
-  const maxRecent = Math.max(1, ...Object.values(recent));
-  const actHorses = activeHorses();
-  const horseCosts = state.horses
-    .map((h) => ({ h, eaten: r.costByHorse[h.id] || 0, stock: r.stockByHorse[h.id] || 0 }))
-    .filter((x) => x.eaten + x.stock > 0.5);
-  // Lager per inköp: öppnade men oanvända balar räknas också som lager
-  const used = {};
-  const load = kgPerBale(state.feedings);
-  for (const b of state.bales) if (load[b.id] > 0) used[b.purchase_id] = (used[b.purchase_id] ?? 0) + 1;
-  const stockBales = {};
-  const stockRows = state.purchases
-    .map((p) => ({ p, n: Math.max(0, Number(p.bale_count) - (used[p.id] ?? 0)) }))
-    .filter((x) => x.n > 0)
-    .sort((a, b) => a.p.date.localeCompare(b.p.date));
-  for (const x of stockRows) stockBales[x.p.payer_id] = (stockBales[x.p.payer_id] ?? 0) + x.n;
+  const perHorse = state.horses
+    .map((h) => ({ h, kg7: recent[h.id] || 0, eaten: r.costByHorse[h.id] || 0, stock: r.stockByHorse[h.id] || 0 }))
+    .filter((x) => x.h.active !== false || x.eaten + x.stock > 0.5);
+  const shareTxt = Object.entries(r.stockShares).sort((a, b) => b[1] - a[1])
+    .map(([id, sh]) => `${esc(horseById(id)?.name || "?")} ${Math.round(sh * 100)} %`).join(", ");
+  const basisTxt = { recent: `efter vad hästarna ätit de senaste ${r.shareDays} dagarna`, all: "efter vad hästarna ätit totalt", equal: "lika per häst (inget ätet än)" }[r.shareBasis];
+  const pays = [...state.payments].sort((a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at));
+  const ownerOpts = (sel = "") => state.owners.map((o) => `<option value="${o.id}" ${o.id === sel ? "selected" : ""}>${esc(o.name)}</option>`).join("");
   app.innerHTML = `
-    ${header("Saldo", "Alla balar fördelas efter vad hästarna ätit – både öppnade och i lager")}
+    ${header("Saldo", "Alla balar fördelas efter vad hästarna ätit")}
     <div class="card">
       <table>
-        <tr><th>Ägare</th><th class="num">Betalat</th><th class="num">Kostnad</th><th class="num">Saldo</th></tr>
-        ${r.owners.map((x) => `<tr><td>${esc(x.owner.name)}${x.cost + x.stockCost > 0.5 ? `<div class="muted" style="font-size:12px">ätit ${kr(x.cost)} · lager ${kr(x.stockCost)}</div>` : ""}</td>
+        <tr><th>Ägare</th><th class="num">Köpt hö</th><th class="num">Kostnad</th><th class="num">Saldo</th></tr>
+        ${r.owners.map((x) => {
+          const sub = [`ätit ${kr(x.cost)}`, `lager ${kr(x.stockCost)}`];
+          if (x.sent > 0.5) sub.push(`swishat ${kr(x.sent)}`);
+          if (x.received > 0.5) sub.push(`fått ${kr(x.received)}`);
+          return `<tr><td>${esc(x.owner.name)}<div class="muted" style="font-size:12px">${sub.join(" · ")}</div></td>
           <td class="num">${kr(x.paid)}</td><td class="num">${kr(x.cost + x.stockCost)}</td>
-          <td class="num ${x.balance > 0.5 ? "pos" : x.balance < -0.5 ? "neg" : ""}">${x.balance > 0.5 ? "+" : ""}${kr(x.balance)}</td></tr>`).join("")}
-        <tr><td><b>Totalt</b></td><td class="num"><b>${kr(r.owners.reduce((s, x) => s + x.paid, 0))}</b></td><td class="num"><b>${kr(r.owners.reduce((s, x) => s + x.cost + x.stockCost, 0))}</b></td><td></td></tr>
+          <td class="num ${x.balance > 0.5 ? "pos" : x.balance < -0.5 ? "neg" : ""}">${x.balance > 0.5 ? "+" : ""}${kr(x.balance)}</td></tr>`;
+        }).join("")}
       </table>
-      <p class="muted" style="margin:10px 0 0">+ = har till godo, − = är skyldig. <b>Betalat</b> = allt hö ägaren köpt. <b>Kostnad</b> = det hästarna ätit av öppnade balar + en del av höet i lager, efter hur mycket hästarna ätit hittills.</p>
+      <p class="muted" style="margin:10px 0 0">+ = har till godo, − = är skyldig. <b>Hö i lager: ${kr(r.stockValue)}</b> (${stock} oöppnade balar)${shareTxt ? ` – delas ${basisTxt}: ${shareTxt}` : ""}.</p>
     </div>
+
     <div class="card">
       <h2>Att swisha</h2>
-      ${r.transfers.length ? r.transfers.map((t) => `<div class="list-item"><div class="grow"><b>${esc(t.from.name)}</b> → <b>${esc(t.to.name)}</b>${t.to.phone ? `<div class="muted">Swish: ${esc(t.to.phone)}</div>` : ""}</div><b>${kr(t.amount)}</b></div>`).join("")
-        : `<p class="muted">Allt är jämnt just nu.</p>`}
+      ${r.transfers.length ? r.transfers.map((t, i) => `<div class="list-item"><div class="grow"><b>${esc(t.from.name)}</b> → <b>${esc(t.to.name)}</b> <b style="white-space:nowrap">${kr(t.amount)}</b>${t.to.phone ? `<div class="muted">Swish: ${esc(t.to.phone)}</div>` : ""}</div>
+          <button class="small" data-paid="${i}">Betalt</button></div>`).join("")
+        : `<p class="muted" style="margin:0">Allt är jämnt just nu.</p>`}
     </div>
+
     <div class="card">
-      <div class="row" style="justify-content:space-between"><h2 style="margin:0">Hö i lager</h2><b style="flex:0 0 auto;font-size:20px">${kr(r.stockValue)}</b></div>
-      <div class="muted" style="margin:2px 0 8px">${stock} oöppnade balar${stockRows.reduce((s, x) => s + x.n, 0) > stock ? " + öppnade men oanvända" : ""}</div>
-      ${stockRows.length ? `<table>
-        <tr><th>Inköp</th><th class="num">Balar</th><th class="num">Värde</th></tr>
-        ${stockRows.map((x) => `<tr><td>${esc(x.p.note || "Inköp")} ${dateShort(x.p.date)}<div class="muted" style="font-size:12px">betalt av ${esc(ownerName(x.p.payer_id))} · ${kr(balePrice(x.p))}/bal</div></td>
-          <td class="num">${x.n}</td><td class="num">${kr(x.n * balePrice(x.p))}</td></tr>`).join("")}
-      </table>
-      <p class="muted" style="margin:8px 0 0">${Object.keys(r.stockShares).length
-        ? `Delas ${state.feedings.length ? "efter vad hästarna ätit hittills" : "lika per häst tills något är loggat"}: ${Object.entries(r.stockShares).sort((a, b) => b[1] - a[1]).map(([id, sh]) => `${esc(horseById(id)?.name || "?")} ${Math.round(sh * 100)} % (${kr(r.stockValue * sh)})`).join(", ")}.`
-        : "Fördelas när det finns aktiva hästar inlagda."}</p>` : `<p class="muted" style="margin:0">Inget hö i lager.</p>`}
+      <h2>Betalningar</h2>
+      ${pays.length ? pays.slice(0, 20).map((p) => `<div class="list-item"><div class="grow"><b>${esc(ownerName(p.from_owner))}</b> → <b>${esc(ownerName(p.to_owner))}</b> ${kr(p.amount)}<div class="muted">${dateSv(p.date)}${p.note ? " · " + esc(p.note) : ""}</div></div>
+          <button class="danger small" data-delpay="${p.id}">Ta bort</button></div>`).join("") : `<p class="muted" style="margin-top:0">Inga betalningar registrerade än. Tryck <b>Betalt</b> ovan när någon har swishat.</p>`}
+      <details style="margin-top:10px"><summary class="muted" style="cursor:pointer">Lägg till betalning själv</summary>
+        <div class="grid2" style="margin-top:8px">
+          <label><span class="label">Från</span><select id="payFrom"><option value="">Välj…</option>${ownerOpts()}</select></label>
+          <label><span class="label">Till</span><select id="payTo"><option value="">Välj…</option>${ownerOpts()}</select></label>
+          <label><span class="label">Belopp (kr)</span><input id="payAmt" inputmode="decimal" placeholder="t.ex. 500"></label>
+          <label><span class="label">Datum</span><input type="date" id="payDate" value="${today()}" max="${today()}"></label>
+        </div>
+        <button class="full" id="payAdd" style="margin-top:10px">Spara betalning</button>
+      </details>
     </div>
-    ${actHorses.length ? `<div class="card">
-      <h2>Förbrukning senaste 7 dagarna</h2>
-      ${actHorses.map((h) => `<div style="margin:8px 0"><div class="row"><span>${esc(h.name)} <span class="muted">${esc(ownerName(h.owner_id))}</span></span><span style="flex:0 0 auto">${kgTxt(recent[h.id] || 0)}</span></div><div class="bar"><i style="width:${((recent[h.id] || 0) / maxRecent) * 100}%"></i></div></div>`).join("")}
-    </div>` : ""}
-    ${horseCosts.length ? `<div class="card"><h2>Kostnad per häst</h2><table>
-      <tr><th>Häst</th><th class="num">Ätit</th><th class="num">Lager</th><th class="num">Totalt</th></tr>
-      ${horseCosts.map((x) => `<tr><td>${esc(x.h.name)}<div class="muted" style="font-size:12px">${esc(ownerName(x.h.owner_id))}</div></td><td class="num">${kr(x.eaten)}</td><td class="num">${kr(x.stock)}</td><td class="num">${kr(x.eaten + x.stock)}</td></tr>`).join("")}</table></div>` : ""}
+
+    ${perHorse.length ? `<div class="card"><h2>Per häst</h2><table>
+      <tr><th>Häst</th><th class="num">7 dagar</th><th class="num">Ätit</th><th class="num">Lager</th></tr>
+      ${perHorse.map((x) => `<tr><td>${esc(x.h.name)}<div class="muted" style="font-size:12px">${esc(ownerName(x.h.owner_id))}</div></td><td class="num">${kgTxt(x.kg7)}</td><td class="num">${kr(x.eaten)}</td><td class="num">${kr(x.stock)}</td></tr>`).join("")}
+    </table></div>` : ""}
+    ${undoBar()}
     ${excelCard()}`;
   bindExcel();
+  bindUndo();
+
+  $$("[data-paid]").forEach((b) => b.addEventListener("click", () => {
+    const t = r.transfers[Number(b.dataset.paid)];
+    const amount = Math.round(t.amount);
+    let id = null;
+    run(async () => {
+      id = must(await db.from("payments").insert({ from_owner: t.from.id, to_owner: t.to.id, amount, date: today() }).select("id").single()).id;
+      form.lastSaved = { undo: async () => must(await db.from("payments").delete().eq("id", id)), text: `${t.from.name} har betalat ${kr(amount)} till ${t.to.name}.` };
+    }, "Betalningen är registrerad");
+  }));
+  $$("[data-delpay]").forEach((b) => b.addEventListener("click", () => {
+    if (!confirmClick(b)) return;
+    const p = state.payments.find((x) => x.id === b.dataset.delpay);
+    const { from_owner, to_owner, amount, date, note } = p;
+    run(async () => {
+      must(await db.from("payments").delete().eq("id", p.id));
+      form.lastSaved = { undo: async () => must(await db.from("payments").insert({ from_owner, to_owner, amount, date, note })), text: "Betalningen är borttagen." };
+    }, "Betalningen är borttagen");
+  }));
+  $("#payAdd").addEventListener("click", () => {
+    const row = { from_owner: $("#payFrom").value, to_owner: $("#payTo").value, amount: parseKg($("#payAmt").value), date: $("#payDate").value || today() };
+    if (!row.from_owner || !row.to_owner) return toast("Välj från och till");
+    if (row.from_owner === row.to_owner) return toast("Från och till måste vara olika personer");
+    if (!row.amount) return toast("Skriv ett belopp");
+    run(async () => { must(await db.from("payments").insert(row)); }, "Betalningen är sparad");
+  });
 }
 
 // ===== Historik =====
@@ -621,7 +706,6 @@ function renderHistorik() {
   app.innerHTML = `
     ${header("Historik", "Tryck Ändra för att rätta en dag")}
     ${undoBar()}
-    ${excelCard()}
     <div class="card">
       ${shown.length ? shown.map(dayCard).join("") : `<p class="muted">Inga utfodringar loggade än.</p>`}
       ${dates.length > histDays ? `<button class="ghost full" id="more" style="margin-top:12px">Visa fler dagar</button>` : ""}
@@ -637,7 +721,6 @@ function renderHistorik() {
     </div>`;
 
   $("#more")?.addEventListener("click", () => { histDays += 14; render(); });
-  bindExcel();
   $$("[data-editday]").forEach((b) => b.addEventListener("click", () => startEditDay(b.dataset.editday)));
   $$("[data-delday]").forEach((b) => b.addEventListener("click", () => {
     if (!confirmClick(b)) return;
@@ -710,12 +793,12 @@ function renderInstallningar() {
     </div>
     <div class="card danger-card">
       <h2>Radera</h2>
-      <p class="muted" style="margin-top:0">Går inte att ångra. En Excel-fil med all data laddas ner automatiskt först, som säkerhetskopia.</p>
+      <p class="muted" style="margin-top:0">Kräver raderingskoden. Går inte att ångra i appen – men en Excel-fil laddas ner först, och databasen sparar också en egen säkerhetskopia.</p>
       <label class="check" style="margin-bottom:8px"><input type="radio" name="wipeWhat" value="log" checked>
         <span><b>Utfodringar, balar och inköp</b><br><span class="muted">Ägare och hästar finns kvar – bra för att börja om på en ny säsong</span></span></label>
       <label class="check"><input type="radio" name="wipeWhat" value="all">
-        <span><b>Allt</b><br><span class="muted">Även ägare och hästar – appen blir helt tom</span></span></label>
-      <label style="display:block;margin-top:10px"><span class="label">Skriv RADERA för att bekräfta</span><input id="wipeConfirm" autocomplete="off" placeholder="RADERA"></label>
+        <span><b>Allt</b><br><span class="muted">Även ägare, hästar och betalningar – appen blir helt tom</span></span></label>
+      <label style="display:block;margin-top:10px"><span class="label">Raderingskod</span><input id="wipeConfirm" type="password" inputmode="numeric" autocomplete="off" placeholder="Raderingskod"></label>
       <button class="danger full" id="wipeBtn" style="margin-top:10px" disabled>Radera</button>
     </div>
     <div class="card">
@@ -732,11 +815,10 @@ function renderInstallningar() {
     window.hbInstallPrompt = null;
     render();
   });
-  $("#wipeConfirm").addEventListener("input", (e) => {
-    $("#wipeBtn").disabled = e.target.value.trim().toUpperCase() !== "RADERA";
-  });
+  $("#wipeConfirm").addEventListener("input", (e) => { $("#wipeBtn").disabled = !e.target.value.trim(); });
   $("#wipeBtn").addEventListener("click", async (e) => {
-    if ($("#wipeConfirm").value.trim().toUpperCase() !== "RADERA") return;
+    const code = $("#wipeConfirm").value.trim();
+    if (!code) return;
     const all = $("input[name=wipeWhat]:checked").value === "all";
     const btn = e.currentTarget;
     btn.disabled = true;
@@ -751,12 +833,14 @@ function renderInstallningar() {
       return;
     }
     btn.textContent = "Raderar…";
-    const tables = all ? ["feedings", "bales", "purchases", "horses", "owners"] : ["feedings", "bales", "purchases"];
+    let wrong = false;
     await run(async () => {
-      for (const t of tables) must(await db.from(t).delete().not("id", "is", null));
+      const ok = must(await db.rpc("hb_wipe", { admin_code: code, include_people: all }));
+      if (!ok) { wrong = true; return; }
       Object.assign(form, { amounts: {}, bales: [], baleMode: "auto", editDate: null, warn: null, lastSaved: null, showBales: false });
-      try { localStorage.removeItem("hb_feeder"); } catch {}
-    }, all ? "Allt är raderat" : "Utfodringar, balar och inköp är raderade");
+      writeJSON(QUEUE_KEY, []);
+    }, null);
+    toast(wrong ? "Fel raderingskod – inget raderades" : all ? "Allt är raderat" : "Utfodringar, balar och inköp är raderade");
   });
   $("#forget").addEventListener("click", (e) => {
     if (!confirmClick(e.target, "Säker? Tryck igen")) return;
@@ -851,8 +935,12 @@ function showCodeScreen(msg = "") {
 
 async function start() {
   try {
-    if (!savedCode() || !(await codeOk(db))) return showCodeScreen(savedCode() ? "Stallkoden har ändrats. Skriv in den nya." : "");
+    let ok;
+    try { ok = savedCode() && (await codeOk(db)); }
+    catch (e) { if (isNetErr(e) && savedCode() && readJSON(CACHE_KEY, null)) ok = true; else throw e; }
+    if (!ok) return showCodeScreen(savedCode() ? "Stallkoden har ändrats. Skriv in den nya." : "");
     await load();
+    flushQueue();
     document.getElementById("tabs").style.display = "";
     render();
   } catch (e) {

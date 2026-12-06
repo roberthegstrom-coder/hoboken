@@ -62,7 +62,8 @@
   table { width: 100%; border-collapse: collapse; font-size: 15px; font-variant-numeric: tabular-nums; }
   th, td { text-align: left; padding: 8px 3px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   th { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
-  td.num, th.num { text-align: right; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  @media (max-width: 420px) { table { font-size: 14px; } }
   .pos { color: var(--green); font-weight: 600; }
   .neg { color: var(--red); font-weight: 600; }
   .msg { border-radius: 10px; padding: 10px 12px; margin: 10px 0 0; font-size: 14px; }

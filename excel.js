@@ -6,7 +6,9 @@ const r0 = (n) => Math.round(Number(n) || 0);
 
 export async function downloadExcel(state, today, stockMode = "none") {
   const XLSX = await import("https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm");
-  const { owners, horses, purchases, bales, feedings } = state;
+  const { owners, horses, purchases, bales } = state;
+  const feedings = state.feedings.filter((f) => !f.queued);
+  const payments = state.payments || [];
   const ownerName = (id) => owners.find((o) => o.id === id)?.name ?? "";
   const horse = (id) => horses.find((h) => h.id === id);
   const purchase = (id) => purchases.find((p) => p.id === id);
@@ -18,7 +20,7 @@ export async function downloadExcel(state, today, stockMode = "none") {
     return `${p?.note || "Inköp"} ${p?.date ?? ""} bal ${baleNr(b)}`;
   };
 
-  const bal = computeBalances(state, { stockMode });
+  const bal = computeBalances(state, { stockMode, today });
   const cost = feedingCosts(state);
   const load = kgPerBale(feedings);
   const left = Object.fromEntries(remainingBales(purchases, bales).map((x) => [x.purchase.id, x.left]));
@@ -28,11 +30,11 @@ export async function downloadExcel(state, today, stockMode = "none") {
 
   const counted = stockMode !== "none" && Object.keys(bal.stockShares).length > 0;
   sheets.push(["Saldo", [
-    ["Ägare", "Betalat (kr)", "Ätit av öppnade balar (kr)", "Andel av lager (kr)", "Kostnad totalt (kr)", "Saldo (kr)"],
-    ...bal.owners.map((x) => [x.owner.name, r0(x.paid), r0(x.cost), r0(x.stockCost), r0(x.cost + x.stockCost), r0(x.balance)]),
+    ["Ägare", "Köpt hö (kr)", "Ätit av öppnade balar (kr)", "Andel av lager (kr)", "Kostnad totalt (kr)", "Swishat (kr)", "Fått (kr)", "Saldo (kr)"],
+    ...bal.owners.map((x) => [x.owner.name, r0(x.paid), r0(x.cost), r0(x.stockCost), r0(x.cost + x.stockCost), r0(x.sent), r0(x.received), r0(x.balance)]),
     [],
     [counted
-      ? "Saldo: + = har till godo, − = är skyldig. Alla inköpta balar räknas; höet i lager delas efter vad hästarna ätit hittills."
+      ? `Saldo: + = har till godo, − = är skyldig. Alla inköpta balar räknas; höet i lager delas efter vad hästarna ätit de senaste ${bal.shareDays} dagarna. Registrerade betalningar är inräknade.`
       : "Saldo: + = har till godo, − = är skyldig. Bara balar som det har utfodrats från räknas."],
     ["Hö i lager totalt (kr)", r0(bal.stockValue)],
     [],
@@ -46,7 +48,12 @@ export async function downloadExcel(state, today, stockMode = "none") {
       const e = bal.costByHorse[h.id] || 0, st = bal.stockByHorse[h.id] || 0;
       return [h.name, ownerName(h.owner_id), r0(e), r0(st), r0(e + st)];
     }),
-  ], [22, 14, 24, 18, 18, 12]]);
+  ], [22, 13, 24, 18, 18, 12, 10, 12]]);
+
+  sheets.push(["Betalningar", [
+    ["Datum", "Från", "Till", "Belopp (kr)", "Anteckning"],
+    ...[...payments].sort((a, b) => a.date.localeCompare(b.date)).map((p) => [p.date, ownerName(p.from_owner), ownerName(p.to_owner), r2(p.amount), p.note || ""]),
+  ], [11, 18, 18, 12, 24]]);
 
   // Kostnad per häst och månad
   const monthly = {};
