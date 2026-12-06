@@ -1,0 +1,139 @@
+// Ren uträkningslogik – inga beroenden, testbar i Node.
+
+export const MEALS = [
+  { value: 1, label: "Frukost" },
+  { value: 2, label: "Lunch" },
+  { value: 3, label: "Middag" },
+  { value: 4, label: "Natt" },
+];
+
+export function mealLabel(v) {
+  return MEALS.find((m) => m.value === Number(v))?.label ?? `Mål ${v}`;
+}
+
+const num = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/** "2,5" / "2.5" / "" -> number (0 om tomt/ogiltigt) */
+export function parseKg(text) {
+  if (text == null) return 0;
+  const n = Number(String(text).trim().replace(",", "."));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Alla datum (YYYY-MM-DD) från from till to, inklusive. Tomt om to < from. Max 366 dagar. */
+export function dateRange(from, to) {
+  const out = [];
+  if (!from) return out;
+  const end = to || from;
+  const d = new Date(from + "T12:00:00Z");
+  const e = new Date(end + "T12:00:00Z");
+  while (d <= e && out.length < 366) {
+    out.push(d.toISOString().slice(0, 10));
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return out;
+}
+
+export function balePrice(purchase) {
+  const count = num(purchase?.bale_count);
+  return count > 0 ? num(purchase.total_price) / count : 0;
+}
+
+/**
+ * Fördelar varje använd bals pris på hästarna efter deras andel av loggade kg på balen.
+ * Betalaren krediteras balens pris först när balen har använts (har loggade kg),
+ * så att summan av alla saldon alltid blir 0. Oanvända balar visas som "i lager".
+ */
+export function computeBalances({ owners, horses, purchases, bales, feedings }) {
+  const horseById = Object.fromEntries(horses.map((h) => [h.id, h]));
+  const purchaseById = Object.fromEntries(purchases.map((p) => [p.id, p]));
+
+  const kgByBale = {}; // baleId -> { total, byHorse: {horseId: kg} }
+  for (const f of feedings) {
+    const kg = num(f.kg);
+    if (kg <= 0 || !f.bale_id) continue;
+    const b = (kgByBale[f.bale_id] ??= { total: 0, byHorse: {} });
+    b.total += kg;
+    b.byHorse[f.horse_id] = (b.byHorse[f.horse_id] ?? 0) + kg;
+  }
+
+  const row = () => ({ paid: 0, cost: 0, inStock: 0 });
+  const byOwner = Object.fromEntries(owners.map((o) => [o.id, row()]));
+  const costByHorse = {};
+
+  for (const bale of bales) {
+    const p = purchaseById[bale.purchase_id];
+    if (!p) continue;
+    const price = balePrice(p);
+    const usage = kgByBale[bale.id];
+    if (!usage || usage.total <= 0) continue;
+    (byOwner[p.payer_id] ??= row()).paid += price;
+    for (const [horseId, kg] of Object.entries(usage.byHorse)) {
+      const share = (price * kg) / usage.total;
+      costByHorse[horseId] = (costByHorse[horseId] ?? 0) + share;
+      const ownerId = horseById[horseId]?.owner_id;
+      if (ownerId) (byOwner[ownerId] ??= row()).cost += share;
+    }
+  }
+
+  // Balar i lager: oöppnade + öppnade men oanvända
+  const usedBalesByPurchase = {};
+  for (const bale of bales) {
+    if (kgByBale[bale.id]?.total > 0) {
+      usedBalesByPurchase[bale.purchase_id] = (usedBalesByPurchase[bale.purchase_id] ?? 0) + 1;
+    }
+  }
+  for (const p of purchases) {
+    const unused = Math.max(0, num(p.bale_count) - (usedBalesByPurchase[p.id] ?? 0));
+    (byOwner[p.payer_id] ??= row()).inStock += unused * balePrice(p);
+  }
+
+  const result = owners.map((o) => {
+    const r = byOwner[o.id] ?? row();
+    return { owner: o, paid: r.paid, cost: r.cost, balance: r.paid - r.cost, inStock: r.inStock };
+  });
+  return { owners: result, costByHorse, transfers: settle(result) };
+}
+
+/** Färre överföringar: den som är skyldig mest betalar den som har mest till godo. */
+export function settle(rows) {
+  const eps = 0.5;
+  const debt = rows.filter((r) => r.balance < -eps).map((r) => ({ o: r.owner, a: -r.balance }));
+  const cred = rows.filter((r) => r.balance > eps).map((r) => ({ o: r.owner, a: r.balance }));
+  debt.sort((a, b) => b.a - a.a);
+  cred.sort((a, b) => b.a - a.a);
+  const out = [];
+  let i = 0, j = 0;
+  while (i < debt.length && j < cred.length) {
+    const amt = Math.min(debt[i].a, cred[j].a);
+    if (amt > eps) out.push({ from: debt[i].o, to: cred[j].o, amount: amt });
+    debt[i].a -= amt;
+    cred[j].a -= amt;
+    if (debt[i].a <= eps) i++;
+    if (cred[j].a <= eps) j++;
+  }
+  return out;
+}
+
+/** Antal balar kvar att öppna per inköp. */
+export function remainingBales(purchases, bales) {
+  const opened = {};
+  for (const b of bales) opened[b.purchase_id] = (opened[b.purchase_id] ?? 0) + 1;
+  return purchases.map((p) => ({ purchase: p, left: Math.max(0, num(p.bale_count) - (opened[p.id] ?? 0)) }));
+}
+
+/** Kg per häst de senaste `days` dagarna räknat bakåt från `today` (YYYY-MM-DD). */
+export function recentConsumption(feedings, today, days = 7) {
+  const from = dateRange(today, today)[0];
+  const start = new Date(from + "T12:00:00Z");
+  start.setUTCDate(start.getUTCDate() - (days - 1));
+  const startStr = start.toISOString().slice(0, 10);
+  const out = {};
+  for (const f of feedings) {
+    if (f.date >= startStr && f.date <= today) out[f.horse_id] = (out[f.horse_id] ?? 0) + num(f.kg);
+  }
+  return out;
+}
