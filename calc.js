@@ -43,26 +43,33 @@ export function balePrice(purchase) {
 }
 
 /**
- * Fördelar varje använd bals pris på hästarna efter deras andel av loggade kg på balen.
- * Betalaren krediteras balens pris först när balen har använts (har loggade kg),
- * så att summan av alla saldon alltid blir 0. Oanvända balar visas som "i lager".
+ * Saldo per ägare.
+ * - Använda balar: varje bals pris fördelas på hästarna efter deras andel av loggade kg på balen (exakt).
+ * - Lager (oöppnade + öppnade men oanvända balar): räknas direkt. Lagrets värde delas på hästarna efter
+ *   deras andel av allt som ätits hittills (lika per aktiv häst om inget är loggat än). När balarna sedan
+ *   används flyttas de från "lager" till exakt fördelning.
+ * Betalaren krediteras hela inköpet, så summan av alla saldon blir 0.
  */
 export function computeBalances({ owners, horses, purchases, bales, feedings }) {
   const horseById = Object.fromEntries(horses.map((h) => [h.id, h]));
   const purchaseById = Object.fromEntries(purchases.map((p) => [p.id, p]));
 
   const kgByBale = {}; // baleId -> { total, byHorse: {horseId: kg} }
+  const kgByHorse = {};
   for (const f of feedings) {
     const kg = num(f.kg);
     if (kg <= 0 || !f.bale_id) continue;
     const b = (kgByBale[f.bale_id] ??= { total: 0, byHorse: {} });
     b.total += kg;
     b.byHorse[f.horse_id] = (b.byHorse[f.horse_id] ?? 0) + kg;
+    if (horseById[f.horse_id]) kgByHorse[f.horse_id] = (kgByHorse[f.horse_id] ?? 0) + kg;
   }
 
-  const row = () => ({ paid: 0, cost: 0, inStock: 0 });
+  const row = () => ({ paid: 0, cost: 0, stockCost: 0, inStock: 0 });
   const byOwner = Object.fromEntries(owners.map((o) => [o.id, row()]));
+  const get = (id) => (byOwner[id] ??= row());
   const costByHorse = {};
+  const stockByHorse = {};
 
   for (const bale of bales) {
     const p = purchaseById[bale.purchase_id];
@@ -70,32 +77,53 @@ export function computeBalances({ owners, horses, purchases, bales, feedings }) 
     const price = balePrice(p);
     const usage = kgByBale[bale.id];
     if (!usage || usage.total <= 0) continue;
-    (byOwner[p.payer_id] ??= row()).paid += price;
+    get(p.payer_id).paid += price;
     for (const [horseId, kg] of Object.entries(usage.byHorse)) {
       const share = (price * kg) / usage.total;
       costByHorse[horseId] = (costByHorse[horseId] ?? 0) + share;
       const ownerId = horseById[horseId]?.owner_id;
-      if (ownerId) (byOwner[ownerId] ??= row()).cost += share;
+      if (ownerId) get(ownerId).cost += share;
     }
   }
 
-  // Balar i lager: oöppnade + öppnade men oanvända
+  // Lager: oöppnade + öppnade men oanvända balar
   const usedBalesByPurchase = {};
   for (const bale of bales) {
-    if (kgByBale[bale.id]?.total > 0) {
-      usedBalesByPurchase[bale.purchase_id] = (usedBalesByPurchase[bale.purchase_id] ?? 0) + 1;
-    }
+    if (kgByBale[bale.id]?.total > 0) usedBalesByPurchase[bale.purchase_id] = (usedBalesByPurchase[bale.purchase_id] ?? 0) + 1;
   }
+  let stockValue = 0;
   for (const p of purchases) {
     const unused = Math.max(0, num(p.bale_count) - (usedBalesByPurchase[p.id] ?? 0));
-    (byOwner[p.payer_id] ??= row()).inStock += unused * balePrice(p);
+    const value = unused * balePrice(p);
+    get(p.payer_id).inStock += value;
+    stockValue += value;
+  }
+
+  // Andelar för lagret: efter ätet hittills, annars lika per aktiv häst
+  const totalKg = Object.values(kgByHorse).reduce((s, x) => s + x, 0);
+  let shares = {};
+  if (totalKg > 0) for (const [h, kg] of Object.entries(kgByHorse)) shares[h] = kg / totalKg;
+  else {
+    const act = horses.filter((h) => h.active !== false);
+    for (const h of act) shares[h.id] = 1 / act.length;
+  }
+  const stockAllocated = stockValue > 0 && Object.keys(shares).length > 0;
+  if (stockAllocated) {
+    for (const p of purchases) {
+      const unused = Math.max(0, num(p.bale_count) - (usedBalesByPurchase[p.id] ?? 0));
+      get(p.payer_id).paid += unused * balePrice(p);
+    }
+    for (const [h, sh] of Object.entries(shares)) {
+      stockByHorse[h] = stockValue * sh;
+      get(horseById[h].owner_id).stockCost += stockValue * sh;
+    }
   }
 
   const result = owners.map((o) => {
     const r = byOwner[o.id] ?? row();
-    return { owner: o, paid: r.paid, cost: r.cost, balance: r.paid - r.cost, inStock: r.inStock };
+    return { owner: o, paid: r.paid, cost: r.cost, stockCost: r.stockCost, balance: r.paid - r.cost - r.stockCost, inStock: r.inStock };
   });
-  return { owners: result, costByHorse, transfers: settle(result) };
+  return { owners: result, costByHorse, stockByHorse, stockValue, stockShares: shares, stockByKg: totalKg > 0, transfers: settle(result) };
 }
 
 /** Färre överföringar: den som är skyldig mest betalar den som har mest till godo. */

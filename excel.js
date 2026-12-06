@@ -27,15 +27,23 @@ export async function downloadExcel(state, today) {
   const sheets = [];
 
   sheets.push(["Saldo", [
-    ["Ägare", "Betalat (kr)", "Ätit (kr)", "Saldo (kr)", "Betalt för hö i lager (kr)"],
-    ...bal.owners.map((x) => [x.owner.name, r0(x.paid), r0(x.cost), r0(x.balance), r0(x.inStock)]),
+    ["Ägare", "Betalat (kr)", "Ätit av öppnade balar (kr)", "Andel av lager (kr)", "Kostnad totalt (kr)", "Saldo (kr)"],
+    ...bal.owners.map((x) => [x.owner.name, r0(x.paid), r0(x.cost), r0(x.stockCost), r0(x.cost + x.stockCost), r0(x.balance)]),
     [],
-    ["Saldo: + = har till godo, − = är skyldig. Bara balar som det har utfodrats från räknas."],
+    ["Saldo: + = har till godo, − = är skyldig. Hela inköpet räknas direkt; höet i lager delas efter vad hästarna ätit hittills."],
+    ["Hö i lager (kr)", r0(bal.stockValue)],
     [],
     ["Att swisha", "", "", ""],
     ["Från", "Till", "Belopp (kr)", "Swish-nummer"],
     ...bal.transfers.map((t) => [t.from.name, t.to.name, r0(t.amount), t.to.phone || ""]),
-  ], [22, 14, 14, 14, 24]]);
+    [],
+    ["Kostnad per häst", "", "", ""],
+    ["Häst", "Ägare", "Ätit (kr)", "Andel av lager (kr)", "Totalt (kr)"],
+    ...horses.map((h) => {
+      const e = bal.costByHorse[h.id] || 0, st = bal.stockByHorse[h.id] || 0;
+      return [h.name, ownerName(h.owner_id), r0(e), r0(st), r0(e + st)];
+    }),
+  ], [22, 16, 24, 18, 18, 12]]);
 
   // Kostnad per häst och månad
   const monthly = {};
