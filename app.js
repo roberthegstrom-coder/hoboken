@@ -151,6 +151,7 @@ function startEditDay(date) {
   const existing = [...new Set(rows.map((f) => f.bale_id))];
   form.baleMode = sameSet(existing, autoBaleIds()) ? "auto" : "manual";
   form.bales = form.baleMode === "auto" ? [] : existing;
+  form.showBales = form.baleMode === "manual";
   form.warn = null;
   form.lastSaved = null;
   if (current() !== "utfodra") location.hash = "#utfodra";
@@ -159,7 +160,7 @@ function startEditDay(date) {
 }
 
 function cancelEdit() {
-  Object.assign(form, { editDate: null, from: today(), to: today(), amounts: {}, warn: null, bales: [], baleMode: "auto" });
+  Object.assign(form, { editDate: null, from: today(), to: today(), amounts: {}, warn: null, bales: [], baleMode: "auto", showBales: false });
   render();
 }
 
@@ -169,9 +170,6 @@ function renderUtfodra() {
   const ob = openBale();
   const load = kgPerBale(state.feedings);
   const left = remainingBales(state.purchases, state.bales).filter((x) => x.left > 0);
-  const stock = left.reduce((s, x) => s + x.left, 0);
-  const recent = recentConsumption(state.feedings, today(), 7);
-  const maxRecent = Math.max(1, ...Object.values(recent));
   const horses = formHorses();
   form.bales = form.bales.filter((id) => baleById(id));
   if (form.baleMode === "manual" && !form.bales.length) form.baleMode = "auto";
@@ -196,23 +194,15 @@ function renderUtfodra() {
       <div style="margin-top:10px">
         ${left.length ? `<select id="newBalePurchase">${left.map((x) =>
             `<option value="${x.purchase.id}" data-left="${x.left}">${esc(x.purchase.note || "Inköp")} ${dateShort(x.purchase.date)} · ${x.left} kvar · ${kr(balePrice(x.purchase))}/bal</option>`).join("")}</select>
-            <div class="open-row">
+            <div class="${form.showCount ? "open-row" : ""}" style="margin-top:8px">
               <label><span class="label" style="color:#cfdcd5">Öppnad</span><input type="date" id="newBaleDate" value="${today()}" max="${today()}"></label>
-              <label><span class="label" style="color:#cfdcd5">Antal</span><input id="newBaleCount" inputmode="numeric" value="1" style="text-align:center"></label>
+              ${form.showCount ? `<label><span class="label" style="color:#cfdcd5">Antal</span><input id="newBaleCount" inputmode="numeric" value="1" style="text-align:center"></label>` : ""}
             </div>
-            <button class="light full" id="openBale" style="margin-top:8px">+ Ny bal öppnad</button>`
+            <button class="light full" id="openBale" style="margin-top:8px">+ Ny bal öppnad</button>
+            ${form.showCount ? "" : `<button class="linkbtn" id="showCount">Öppnade ni flera balar samma dag?</button>`}`
           : `<div class="muted">Inga oöppnade balar. Lägg in ett inköp under Inköp.</div>`}
       </div>
     </div>
-
-    <div class="card">
-      <div class="row" style="justify-content:space-between"><span>Oöppnade balar kvar</span><b style="flex:0 0 auto;font-size:20px">${stock}</b></div>
-    </div>
-
-    ${horses.length ? `<div class="card">
-      <span class="label">Förbrukning senaste 7 dagarna</span>
-      ${horses.map((h) => `<div style="margin:8px 0"><div class="row"><span>${esc(h.name)} <span class="muted">${esc(ownerName(h.owner_id))}</span></span><span style="flex:0 0 auto">${kgTxt(recent[h.id] || 0)}</span></div><div class="bar"><i style="width:${((recent[h.id] || 0) / maxRecent) * 100}%"></i></div></div>`).join("")}
-    </div>` : ""}
 
     <div class="card" id="logCard">
       ${form.editDate ? `<div class="msg warn" style="margin:0 0 12px">Du ändrar <b>${dateSv(form.editDate)}</b>. Spara ersätter allt som är loggat den dagen. <button class="ghost small" id="cancelEdit" style="margin-left:6px">Avbryt</button></div>` : ""}
@@ -222,14 +212,17 @@ function renderUtfodra() {
         <label><span class="label">Till datum</span><input type="date" id="fTo" value="${form.to}" min="${form.from}" ${form.editDate ? "disabled" : ""}></label>
       </div>
 
-      <span class="label" style="margin-top:14px">Balar som användes</span>
-      ${choosable.length ? `<div class="checks">${choosable.map((b) => `
+      <span class="label" style="margin-top:14px">Bal</span>
+      ${!choosable.length ? `<p class="muted" style="margin:0">Öppna en bal först (ovan).</p>`
+        : form.baleMode === "auto" && !form.showBales ? `<div class="row" style="align-items:center">
+            <div class="muted" style="font-size:14px">${chosen.length ? chosen.map((id) => esc(baleName(baleById(id)))).join(", ") : "Ingen bal öppen de dagarna"}<br>väljs efter öppningsdatum</div>
+            <button class="ghost small" id="showBales" style="flex:0 0 auto">Välj bal själv</button></div>`
+        : `<div class="checks">${choosable.map((b) => `
         <label class="check"><input type="checkbox" value="${b.id}" ${chosen.includes(b.id) ? "checked" : ""}>
           <span><b>${esc(baleName(b))}</b>${b.status === "open" ? " · öppen" : ""}<br><span class="muted">Öppnad ${dateShort(b.opened_date)} · ${loadTxt(b, load[b.id] || 0)}</span></span></label>`).join("")}</div>
         <p class="muted" style="margin:6px 0 0">${form.baleMode === "auto"
-          ? "Väljs automatiskt efter när balarna öppnades – varje dag hamnar på balen som var öppen då. Bocka själv om du vill välja."
-          : `Du har valt själv: mängden delas lika på de ibockade balarna. <button class="ghost small" id="autoBales">Välj efter datum</button>`}</p>`
-        : `<p class="muted">Öppna en bal först (ovan).</p>`}
+          ? `Bocka i de balar som användes. <button class="ghost small" id="autoBales">Välj efter datum</button>`
+          : `Mängden delas lika på de ibockade balarna. <button class="ghost small" id="autoBales">Välj efter datum</button>`}</p>`}
 
       <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center">
         <span class="label" style="margin:0">Kg per mål</span>
@@ -253,7 +246,7 @@ function renderUtfodra() {
     const sel = $("#newBalePurchase");
     const pid = sel.value;
     const max = Number(sel.selectedOptions[0].dataset.left);
-    const n = Math.round(parseKg($("#newBaleCount").value));
+    const n = $("#newBaleCount") ? Math.round(parseKg($("#newBaleCount").value)) : 1;
     const date = $("#newBaleDate").value || today();
     if (!n) return toast("Ange antal balar");
     if (date > today()) return toast("Datumet kan inte vara i framtiden");
@@ -268,7 +261,8 @@ function renderUtfodra() {
       }));
       const created = must(await db.from("bales").insert(rows).select());
       await normalizeOpen();
-      if (n > 1) { form.baleMode = "manual"; form.bales = created.map((b) => b.id); }
+      if (n > 1) { form.baleMode = "manual"; form.bales = created.map((b) => b.id); form.showBales = true; }
+      form.showCount = false;
       form.warn = null;
     }, n === 1 ? "Ny bal öppnad" : `${n} balar öppnade`);
   });
@@ -304,7 +298,9 @@ function renderUtfodra() {
     toast(`Ifyllt från ${dateSv(last.date)}`);
     render();
   });
-  $("#autoBales")?.addEventListener("click", () => { form.baleMode = "auto"; form.bales = []; form.warn = null; render(); });
+  $("#autoBales")?.addEventListener("click", () => { form.baleMode = "auto"; form.bales = []; form.showBales = false; form.warn = null; render(); });
+  $("#showBales")?.addEventListener("click", () => { form.showBales = true; render(); });
+  $("#showCount")?.addEventListener("click", () => { form.showCount = true; render(); });
   $("#save").addEventListener("click", saveFeedings);
   bindUndo();
 }
@@ -404,7 +400,7 @@ async function saveFeedings() {
       text: editDate ? `${dateSv(editDate)} är ändrad.` : `Sparat för ${days.length === 1 ? dateSv(days[0]) : `${days.length} dagar (${dateShort(days[0])}–${dateShort(days.at(-1))})`}.`,
     };
     Object.assign(form, { amounts: {}, warn: null, editDate: null });
-    if (editDate) { form.from = form.to = today(); form.bales = []; form.baleMode = "auto"; }
+    if (editDate) { form.from = form.to = today(); form.bales = []; form.baleMode = "auto"; form.showBales = false; }
   }, editDate ? "Ändringen är sparad" : "Sparat");
   if (!ok) { btn.disabled = false; btn.textContent = "Spara"; }
 }
@@ -519,6 +515,11 @@ function renderInkop() {
 // ===== Saldo =====
 function renderSaldo() {
   const r = computeBalances(state);
+  const left = remainingBales(state.purchases, state.bales).filter((x) => x.left > 0);
+  const stock = left.reduce((s, x) => s + x.left, 0);
+  const recent = recentConsumption(state.feedings, today(), 7);
+  const maxRecent = Math.max(1, ...Object.values(recent));
+  const actHorses = activeHorses();
   const horseCosts = state.horses.map((h) => ({ h, c: r.costByHorse[h.id] || 0 })).filter((x) => x.c > 0);
   const stockTotal = r.owners.reduce((s, x) => s + x.inStock, 0);
   app.innerHTML = `
@@ -536,6 +537,14 @@ function renderSaldo() {
       ${r.transfers.length ? r.transfers.map((t) => `<div class="list-item"><div class="grow"><b>${esc(t.from.name)}</b> → <b>${esc(t.to.name)}</b>${t.to.phone ? `<div class="muted">Swish: ${esc(t.to.phone)}</div>` : ""}</div><b>${kr(t.amount)}</b></div>`).join("")
         : `<p class="muted">Allt är jämnt just nu.</p>`}
     </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between"><h2 style="margin:0">Oöppnade balar kvar</h2><b style="flex:0 0 auto;font-size:20px">${stock}</b></div>
+      ${left.length ? `<div class="muted" style="margin-top:4px">${left.map((x) => `${esc(x.purchase.note || "Inköp")} ${dateShort(x.purchase.date)}: ${x.left}`).join(" · ")}</div>` : ""}
+    </div>
+    ${actHorses.length ? `<div class="card">
+      <h2>Förbrukning senaste 7 dagarna</h2>
+      ${actHorses.map((h) => `<div style="margin:8px 0"><div class="row"><span>${esc(h.name)} <span class="muted">${esc(ownerName(h.owner_id))}</span></span><span style="flex:0 0 auto">${kgTxt(recent[h.id] || 0)}</span></div><div class="bar"><i style="width:${((recent[h.id] || 0) / maxRecent) * 100}%"></i></div></div>`).join("")}
+    </div>` : ""}
     ${horseCosts.length ? `<div class="card"><h2>Kostnad per häst</h2><table>${horseCosts.map((x) => `<tr><td>${esc(x.h.name)} <span class="muted">${esc(ownerName(x.h.owner_id))}</span></td><td class="num">${kr(x.c)}</td></tr>`).join("")}</table></div>` : ""}
     ${stockTotal > 0 ? `<div class="card"><h2>Hö i lager (ej fördelat än)</h2><table>${r.owners.filter((x) => x.inStock > 0).map((x) => `<tr><td>${esc(x.owner.name)} har betalat</td><td class="num">${kr(x.inStock)}</td></tr>`).join("")}</table>
       <p class="muted" style="margin:10px 0 0">Räknas in i saldot när balarna börjar användas.</p></div>` : ""}`;
