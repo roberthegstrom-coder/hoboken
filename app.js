@@ -530,8 +530,9 @@ function bindExcel() {
 }
 
 // ===== Saldo =====
-// Hur höet i lager räknas i saldot: hela inköpet direkt, lagret delas lika per aktiv häst.
-const STOCK_MODE = "equal";
+// Hur höet i lager räknas i saldot: hela inköpet direkt, lagret delas efter vad hästarna ätit hittills
+// (lika per aktiv häst innan något är loggat).
+const STOCK_MODE = "eaten";
 
 function renderSaldo() {
   const r = computeBalances(state, { stockMode: STOCK_MODE });
@@ -554,7 +555,7 @@ function renderSaldo() {
     .sort((a, b) => a.p.date.localeCompare(b.p.date));
   for (const x of stockRows) stockBales[x.p.payer_id] = (stockBales[x.p.payer_id] ?? 0) + x.n;
   app.innerHTML = `
-    ${header("Saldo", "Hela inköpet räknas direkt – lagret delas lika per häst")}
+    ${header("Saldo", "Alla balar fördelas efter vad hästarna ätit – både öppnade och i lager")}
     <div class="card">
       <table>
         <tr><th>Ägare</th><th class="num">Betalat</th><th class="num">Kostnad</th><th class="num">Saldo</th></tr>
@@ -563,7 +564,7 @@ function renderSaldo() {
           <td class="num ${x.balance > 0.5 ? "pos" : x.balance < -0.5 ? "neg" : ""}">${x.balance > 0.5 ? "+" : ""}${kr(x.balance)}</td></tr>`).join("")}
         <tr><td><b>Totalt</b></td><td class="num"><b>${kr(r.owners.reduce((s, x) => s + x.paid, 0))}</b></td><td class="num"><b>${kr(r.owners.reduce((s, x) => s + x.cost + x.stockCost, 0))}</b></td><td></td></tr>
       </table>
-      <p class="muted" style="margin:10px 0 0">+ = har till godo, − = är skyldig. <b>Betalat</b> = allt hö ägaren köpt. <b>Kostnad</b> = det hästarna ätit av öppnade balar (exakt) + en lika stor del per häst av höet i lager.</p>
+      <p class="muted" style="margin:10px 0 0">+ = har till godo, − = är skyldig. <b>Betalat</b> = allt hö ägaren köpt. <b>Kostnad</b> = det hästarna ätit av öppnade balar + en del av höet i lager, efter hur mycket hästarna ätit hittills.</p>
     </div>
     <div class="card">
       <h2>Att swisha</h2>
@@ -579,7 +580,7 @@ function renderSaldo() {
           <td class="num">${x.n}</td><td class="num">${kr(x.n * balePrice(x.p))}</td></tr>`).join("")}
       </table>
       <p class="muted" style="margin:8px 0 0">${Object.keys(r.stockShares).length
-        ? `Delas lika på ${Object.keys(r.stockShares).length} hästar: ${kr(r.stockValue / Object.keys(r.stockShares).length)} per häst. När en bal används räknas den i stället exakt efter vad hästarna åt av den.`
+        ? `Delas ${state.feedings.length ? "efter vad hästarna ätit hittills" : "lika per häst tills något är loggat"}: ${Object.entries(r.stockShares).sort((a, b) => b[1] - a[1]).map(([id, sh]) => `${esc(horseById(id)?.name || "?")} ${Math.round(sh * 100)} % (${kr(r.stockValue * sh)})`).join(", ")}.`
         : "Fördelas när det finns aktiva hästar inlagda."}</p>` : `<p class="muted" style="margin:0">Inget hö i lager.</p>`}
     </div>
     ${actHorses.length ? `<div class="card">

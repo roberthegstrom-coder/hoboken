@@ -32,7 +32,7 @@ export async function downloadExcel(state, today, stockMode = "none") {
     ...bal.owners.map((x) => [x.owner.name, r0(x.paid), r0(x.cost), r0(x.stockCost), r0(x.cost + x.stockCost), r0(x.balance)]),
     [],
     [counted
-      ? "Saldo: + = har till godo, − = är skyldig. Hela inköpet räknas direkt; höet i lager delas lika per häst tills balarna används."
+      ? "Saldo: + = har till godo, − = är skyldig. Alla inköpta balar räknas; höet i lager delas efter vad hästarna ätit hittills."
       : "Saldo: + = har till godo, − = är skyldig. Bara balar som det har utfodrats från räknas."],
     ["Hö i lager totalt (kr)", r0(bal.stockValue)],
     [],
