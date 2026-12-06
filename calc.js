@@ -125,6 +125,44 @@ export function remainingBales(purchases, bales) {
   return purchases.map((p) => ({ purchase: p, left: Math.max(0, num(p.bale_count) - (opened[p.id] ?? 0)) }));
 }
 
+/**
+ * Bygger rader att spara: en per dag × (häst, mål) × bal.
+ * Används flera balar delas varje mängd lika på dem (resten hamnar på sista balen),
+ * så att varje bal får samma andelar mellan hästarna.
+ */
+export function buildRows(days, entries, baleIds) {
+  const rows = [];
+  const n = baleIds.length;
+  if (!n) return rows;
+  for (const date of days) {
+    for (const e of entries) {
+      const part = Math.floor((e.kg / n) * 100) / 100;
+      baleIds.forEach((bale_id, i) => {
+        const kg = i === n - 1 ? Math.round((e.kg - part * (n - 1)) * 100) / 100 : part;
+        if (kg > 0) rows.push({ date, horse_id: e.horse_id, meal: e.meal, kg, bale_id });
+      });
+    }
+  }
+  return rows;
+}
+
+/** Loggade kg per bal (valfritt med extra rader som ännu inte sparats). */
+export function kgPerBale(feedings, extraRows = []) {
+  const out = {};
+  for (const f of [...feedings, ...extraRows]) out[f.bale_id] = (out[f.bale_id] ?? 0) + num(f.kg);
+  return out;
+}
+
+/** Balar där loggade kg är mer än ca-vikten × tolerans. Balar utan känd vikt kontrolleras inte. */
+export function overloadedBales({ bales, purchases, feedings, extraRows = [], baleIds = null, tolerance = 1.1 }) {
+  const load = kgPerBale(feedings, extraRows);
+  const pById = Object.fromEntries(purchases.map((p) => [p.id, p]));
+  return bales
+    .filter((b) => !baleIds || baleIds.includes(b.id))
+    .map((b) => ({ bale: b, logged: load[b.id] ?? 0, weight: num(pById[b.purchase_id]?.weight_per_bale) }))
+    .filter((x) => x.weight > 0 && x.logged > x.weight * tolerance);
+}
+
 /** Kg per häst de senaste `days` dagarna räknat bakåt från `today` (YYYY-MM-DD). */
 export function recentConsumption(feedings, today, days = 7) {
   const from = dateRange(today, today)[0];

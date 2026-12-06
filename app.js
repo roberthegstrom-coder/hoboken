@@ -1,7 +1,7 @@
 import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
 import { SUPABASE_URL, SUPABASE_KEY } from "./config.js";
 import {
-  MEALS, mealLabel, parseKg, dateRange, balePrice,
+  MEALS, mealLabel, parseKg, dateRange, balePrice, buildRows, kgPerBale, overloadedBales,
   computeBalances, remainingBales, recentConsumption,
 } from "./calc.js";
 
@@ -13,6 +13,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const nf = new Intl.NumberFormat("sv-SE", { maximumFractionDigits: 1 });
 const kr = (n) => new Intl.NumberFormat("sv-SE", { maximumFractionDigits: 0 }).format(Math.round(n)) + " kr";
 const kgTxt = (n) => nf.format(n) + " kg";
+const kgInput = (n) => (n ? String(Math.round(n * 100) / 100).replace(".", ",") : "");
 const today = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -47,6 +48,8 @@ function confirmClick(btn, label = "Säker?") {
   return false;
 }
 
+const must = ({ error, data }) => { if (error) throw error; return data; };
+
 // ---------- data ----------
 const state = { owners: [], horses: [], purchases: [], bales: [], feedings: [], loaded: false };
 
@@ -54,8 +57,7 @@ async function fetchAll(table, order) {
   const out = [];
   const size = 1000;
   for (let from = 0; ; from += size) {
-    const { data, error } = await db.from(table).select("*").order(order, { ascending: true }).order("id").range(from, from + size - 1);
-    if (error) throw error;
+    const data = must(await db.from(table).select("*").order(order, { ascending: true }).order("id").range(from, from + size - 1));
     out.push(...data);
     if (data.length < size) break;
   }
@@ -79,9 +81,12 @@ async function run(fn, okText) {
     await load();
     if (okText) toast(okText);
     render();
+    return true;
   } catch (e) {
     console.error(e);
     toast(friendlyError(e));
+    try { await load(); render(); } catch {}
+    return false;
   }
 }
 
@@ -90,13 +95,18 @@ const horseById = (id) => state.horses.find((h) => h.id === id);
 const purchaseById = (id) => state.purchases.find((p) => p.id === id);
 const openBale = () => state.bales.find((b) => b.status === "open");
 const activeHorses = () => state.horses.filter((h) => h.active !== false);
+const baleById = (id) => state.bales.find((b) => b.id === id);
+const baleWeight = (b) => Number(purchaseById(b?.purchase_id)?.weight_per_bale) || 0;
 const baleName = (b) => {
-  if (!b) return "Ingen bal";
+  if (!b) return "Okänd bal";
   const p = purchaseById(b.purchase_id);
   const nr = state.bales.filter((x) => x.purchase_id === b.purchase_id).sort((x, y) => x.opened_at.localeCompare(y.opened_at)).findIndex((x) => x.id === b.id) + 1;
   return `${p?.note || "Inköp"} ${p ? dateShort(p.date) : ""} · bal ${nr}`;
 };
-const kgOnBale = (id) => state.feedings.filter((f) => f.bale_id === id).reduce((s, f) => s + Number(f.kg), 0);
+const loadTxt = (b, load) => {
+  const w = baleWeight(b);
+  return w ? `${kgTxt(load)} av ca ${kgTxt(w)}` : `${kgTxt(load)} loggat`;
+};
 
 // ---------- sidor ----------
 function header(title, sub = "") {
@@ -109,34 +119,68 @@ function needSetup() {
 }
 
 // ===== Utfodra =====
-const form = { from: null, to: null, feeder: localStorage.getItem("hb_feeder") || "", bale: "", amounts: {}, warn: null };
+// editDate: när satt ersätter Spara allt som är loggat den dagen (rätta fel).
+const form = { from: null, to: null, bales: [], amounts: {}, warn: null, editDate: null, lastSaved: null };
+
+function startEditDay(date) {
+  const rows = state.feedings.filter((f) => f.date === date);
+  form.editDate = date;
+  form.from = form.to = date;
+  form.amounts = {};
+  for (const f of rows) {
+    const a = (form.amounts[f.horse_id] ??= {});
+    a[f.meal] = (a[f.meal] ?? 0) + Number(f.kg);
+  }
+  for (const h of Object.keys(form.amounts)) for (const m of Object.keys(form.amounts[h])) form.amounts[h][m] = kgInput(form.amounts[h][m]);
+  form.bales = [...new Set(rows.map((f) => f.bale_id))];
+  form.warn = null;
+  form.lastSaved = null;
+  if (current() !== "utfodra") location.hash = "#utfodra";
+  else render();
+  setTimeout(() => window.scrollTo(0, ($("#logCard")?.offsetTop || 10) - 10), 60);
+}
+
+function cancelEdit() {
+  Object.assign(form, { editDate: null, from: today(), to: today(), amounts: {}, warn: null, bales: [] });
+  render();
+}
 
 function renderUtfodra() {
   form.from ??= today();
   form.to ??= today();
   const ob = openBale();
+  const load = kgPerBale(state.feedings);
   const left = remainingBales(state.purchases, state.bales).filter((x) => x.left > 0);
   const stock = left.reduce((s, x) => s + x.left, 0);
   const recent = recentConsumption(state.feedings, today(), 7);
   const maxRecent = Math.max(1, ...Object.values(recent));
-  const horses = activeHorses();
-  if (!form.bale || !state.bales.some((b) => b.id === form.bale)) form.bale = ob?.id || "";
-  if (form.feeder && !state.owners.some((o) => o.id === form.feeder)) form.feeder = "";
+  const horses = formHorses();
+  form.bales = form.bales.filter((id) => baleById(id));
+  if (!form.bales.length && ob && !form.editDate) form.bales = [ob.id];
 
-  const days = dateRange(form.from, form.to);
-  const perDay = horses.reduce((s, h) => s + MEALS.reduce((t, m) => t + parseKg(form.amounts[h.id]?.[m.value]), 0), 0);
+  const obOver = ob && baleWeight(ob) && load[ob.id] > baleWeight(ob) * 1.1;
+  const obPct = ob && baleWeight(ob) ? Math.min(100, ((load[ob.id] || 0) / baleWeight(ob)) * 100) : 0;
+
+  // Balar att välja bland: de 6 senaste + de som redan är valda
+  const recentBales = [...state.bales].reverse().slice(0, 6);
+  const choosable = [...recentBales, ...form.bales.map(baleById).filter((b) => b && !recentBales.includes(b))];
 
   app.innerHTML = `
     ${header("Utfodra", new Date().toLocaleDateString("sv-SE", { weekday: "long", day: "numeric", month: "long" }))}
     ${needSetup()}
     <div class="card dark">
       <span class="label" style="color:#cfdcd5">Öppen bal</span>
-      ${ob ? `<b>${esc(baleName(ob))}</b><div class="muted">${kgTxt(kgOnBale(ob.id))} loggat · ${kr(balePrice(purchaseById(ob.purchase_id)))}/bal</div>`
+      ${ob ? `<b>${esc(baleName(ob))}</b><div class="muted">${loadTxt(ob, load[ob.id] || 0)} · ${kr(balePrice(purchaseById(ob.purchase_id)))}/bal</div>
+              ${baleWeight(ob) ? `<div class="bar dark-bar"><i style="width:${obPct}%"></i></div>` : ""}
+              ${obOver ? `<div class="msg warn" style="margin-top:10px">Det är loggat mer än balen väger. Har ni glömt att öppna en ny bal?</div>` : ""}`
            : `<b>Ingen bal öppen</b><div class="muted">Öppna en bal när ni börjar på en ny.</div>`}
       <div style="margin-top:10px">
-        ${left.length ? `<div class="row"><select id="newBalePurchase">${left.map((x) =>
-            `<option value="${x.purchase.id}">${esc(x.purchase.note || "Inköp")} ${dateShort(x.purchase.date)} · ${x.left} kvar · ${kr(balePrice(x.purchase))}/bal</option>`).join("")}</select>
-            <button class="light" id="openBale" style="flex:0 0 auto">+ Ny bal öppnad</button></div>`
+        ${left.length ? `<select id="newBalePurchase">${left.map((x) =>
+            `<option value="${x.purchase.id}" data-left="${x.left}">${esc(x.purchase.note || "Inköp")} ${dateShort(x.purchase.date)} · ${x.left} kvar · ${kr(balePrice(x.purchase))}/bal</option>`).join("")}</select>
+            <div class="row" style="margin-top:8px">
+              <label class="row" style="flex:0 0 auto;gap:6px;color:#cfdcd5;font-size:14px">Antal <input id="newBaleCount" inputmode="numeric" value="1" style="width:56px;text-align:center"></label>
+              <button class="light" id="openBale">+ Ny bal öppnad</button>
+            </div>`
           : `<div class="muted">Inga oöppnade balar. Lägg in ett inköp under Inköp.</div>`}
       </div>
     </div>
@@ -150,20 +194,24 @@ function renderUtfodra() {
       ${horses.map((h) => `<div style="margin:8px 0"><div class="row"><span>${esc(h.name)} <span class="muted">${esc(ownerName(h.owner_id))}</span></span><span style="flex:0 0 auto">${kgTxt(recent[h.id] || 0)}</span></div><div class="bar"><i style="width:${((recent[h.id] || 0) / maxRecent) * 100}%"></i></div></div>`).join("")}
     </div>` : ""}
 
-    <div class="card">
-      <h2>Logga utfodring</h2>
+    <div class="card" id="logCard">
+      ${form.editDate ? `<div class="msg warn" style="margin:0 0 12px">Du ändrar <b>${dateSv(form.editDate)}</b>. Spara ersätter allt som är loggat den dagen. <button class="ghost small" id="cancelEdit" style="margin-left:6px">Avbryt</button></div>` : ""}
+      <h2>${form.editDate ? "Ändra utfodring" : "Logga utfodring"}</h2>
       <div class="grid2">
-        <label><span class="label">Från datum</span><input type="date" id="fFrom" value="${form.from}"></label>
-        <label><span class="label">Till datum</span><input type="date" id="fTo" value="${form.to}" min="${form.from}"></label>
+        <label><span class="label">Från datum</span><input type="date" id="fFrom" value="${form.from}" ${form.editDate ? "disabled" : ""}></label>
+        <label><span class="label">Till datum</span><input type="date" id="fTo" value="${form.to}" min="${form.from}" ${form.editDate ? "disabled" : ""}></label>
       </div>
-      <div class="grid2" style="margin-top:10px">
-        <label><span class="label">Utfodrar</span><select id="fFeeder"><option value="">Välj…</option>${state.owners.map((o) => `<option value="${o.id}" ${o.id === form.feeder ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select></label>
-        <label><span class="label">Bal</span><select id="fBale"><option value="">Välj bal…</option>${[...state.bales].reverse().map((b) => `<option value="${b.id}" ${b.id === form.bale ? "selected" : ""}>${esc(baleName(b))}${b.status === "open" ? " (öppen)" : ""}</option>`).join("")}</select></label>
-      </div>
+
+      <span class="label" style="margin-top:14px">Balar som användes</span>
+      ${choosable.length ? `<div class="checks">${choosable.map((b) => `
+        <label class="check"><input type="checkbox" value="${b.id}" ${form.bales.includes(b.id) ? "checked" : ""}>
+          <span><b>${esc(baleName(b))}</b>${b.status === "open" ? " · öppen" : ""}<br><span class="muted">${loadTxt(b, load[b.id] || 0)}</span></span></label>`).join("")}</div>
+        <p class="muted" style="margin:6px 0 0">Bocka i flera om en ny bal öppnades under perioden – mängden delas lika på dem.</p>`
+        : `<p class="muted">Öppna en bal först (ovan).</p>`}
 
       <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center">
         <span class="label" style="margin:0">Kg per mål</span>
-        <button class="ghost small" id="fillLast">Fyll i som förra gången</button>
+        ${form.editDate ? "" : `<button class="ghost small" id="fillLast">Fyll i som förra gången</button>`}
       </div>
       ${horses.length ? horses.map((h) => `
         <div class="horse">
@@ -171,25 +219,38 @@ function renderUtfodra() {
           <div class="meals">${MEALS.map((m) => `<label><span>${m.label}</span><input inputmode="decimal" placeholder="0" data-h="${h.id}" data-m="${m.value}" value="${esc(form.amounts[h.id]?.[m.value] ?? "")}"></label>`).join("")}</div>
         </div>`).join("") : `<p class="muted">Inga aktiva hästar.</p>`}
 
-      <p class="muted" id="sumLine" style="margin:12px 0 8px">${sumText(days.length, perDay)}</p>
-      ${form.warn ? `<div class="msg ${form.warn.type}">${form.warn.text}</div>` : ""}
-      <button class="full" id="save" style="margin-top:10px">${form.warn?.confirm ? "Spara ändå" : "Spara"}</button>
+      <p class="muted" id="sumLine" style="margin:12px 0 8px"></p>
+      ${form.warn ? `<div class="msg ${form.warn.type}" id="formWarn">${form.warn.text}</div>` : ""}
+      <button class="full" id="save" style="margin-top:10px">${form.warn?.confirm ? "Spara ändå" : form.editDate ? "Spara ändringen" : "Spara"}</button>
+      ${form.lastSaved ? `<div class="msg ok">${esc(form.lastSaved.text)} <button class="ghost small" id="undo" style="margin-left:6px">Ångra</button></div>` : ""}
     </div>`;
 
+  updateSum();
+
   $("#openBale")?.addEventListener("click", () => {
-    const pid = $("#newBalePurchase").value;
+    const sel = $("#newBalePurchase");
+    const pid = sel.value;
+    const max = Number(sel.selectedOptions[0].dataset.left);
+    const n = Math.round(parseKg($("#newBaleCount").value));
+    if (!n) return toast("Ange antal balar");
+    if (n > max) return toast(`Det finns bara ${max} kvar från det inköpet`);
     run(async () => {
-      const ob2 = openBale();
-      if (ob2) {
-        const { error } = await db.from("bales").update({ status: "finished", finished_at: new Date().toISOString() }).eq("id", ob2.id);
-        if (error) throw error;
-      }
-      const { data, error } = await db.from("bales").insert({ purchase_id: pid, status: "open" }).select().single();
-      if (error) throw error;
-      form.bale = data.id;
-    }, "Ny bal öppnad");
+      const prev = openBale();
+      if (prev) must(await db.from("bales").update({ status: "finished", finished_at: new Date().toISOString() }).eq("id", prev.id));
+      const t0 = Date.now();
+      const rows = Array.from({ length: n }, (_, i) => ({
+        purchase_id: pid,
+        status: i === n - 1 ? "open" : "finished",
+        opened_at: new Date(t0 + i).toISOString(),
+        finished_at: i === n - 1 ? null : new Date(t0 + i).toISOString(),
+      }));
+      const created = must(await db.from("bales").insert(rows).select());
+      form.bales = created.map((b) => b.id);
+      form.warn = null;
+    }, n === 1 ? "Ny bal öppnad" : `${n} balar öppnade`);
   });
 
+  $("#cancelEdit")?.addEventListener("click", cancelEdit);
   $("#fFrom").addEventListener("change", (e) => {
     form.from = e.target.value || today();
     if (!form.to || form.to < form.from) form.to = form.from;
@@ -197,101 +258,171 @@ function renderUtfodra() {
     render();
   });
   $("#fTo").addEventListener("change", (e) => { form.to = e.target.value || form.from; form.warn = null; render(); });
-  $("#fFeeder").addEventListener("change", (e) => { form.feeder = e.target.value; localStorage.setItem("hb_feeder", form.feeder); });
-  $("#fBale").addEventListener("change", (e) => { form.bale = e.target.value; });
+  $$(".checks input").forEach((c) => c.addEventListener("change", () => {
+    form.bales = $$(".checks input:checked").map((x) => x.value);
+    clearWarn();
+    updateSum();
+  }));
   $$(".meals input").forEach((inp) => inp.addEventListener("input", () => {
     (form.amounts[inp.dataset.h] ??= {})[inp.dataset.m] = inp.value;
-    if (form.warn) { form.warn = null; $(".msg")?.remove(); $("#save").textContent = "Spara"; }
-    const per = activeHorses().reduce((s, h) => s + MEALS.reduce((t, m) => t + parseKg(form.amounts[h.id]?.[m.value]), 0), 0);
-    $("#sumLine").textContent = sumText(dateRange(form.from, form.to).length, per);
+    clearWarn();
+    updateSum();
   }));
-  $("#fillLast").addEventListener("click", () => {
+  $("#fillLast")?.addEventListener("click", () => {
     const last = [...state.feedings].sort((a, b) => b.date.localeCompare(a.date))[0];
     if (!last) return toast("Inget loggat ännu");
     form.amounts = {};
     for (const f of state.feedings.filter((x) => x.date === last.date)) {
-      (form.amounts[f.horse_id] ??= {})[f.meal] = String(f.kg).replace(".", ",");
+      const a = (form.amounts[f.horse_id] ??= {});
+      a[f.meal] = (parseKg(a[f.meal]) || 0) + Number(f.kg);
     }
+    for (const h of Object.keys(form.amounts)) for (const m of Object.keys(form.amounts[h])) form.amounts[h][m] = kgInput(form.amounts[h][m]);
     toast(`Ifyllt från ${dateSv(last.date)}`);
     render();
   });
   $("#save").addEventListener("click", saveFeedings);
+  $("#undo")?.addEventListener("click", undoLast);
 }
 
-function sumText(nDays, perDay) {
-  if (!nDays) return "Välj datum.";
-  const d = nDays === 1 ? "1 dag" : `${nDays} dagar`;
-  return `${d} × ${kgTxt(perDay)} = ${kgTxt(nDays * perDay)} totalt`;
+function clearWarn() {
+  if (!form.warn) return;
+  form.warn = null;
+  $("#formWarn")?.remove();
+  $("#save").textContent = form.editDate ? "Spara ändringen" : "Spara";
 }
 
-async function saveFeedings() {
-  const days = dateRange(form.from, form.to);
+// Aktiva hästar + hästar som har en mängd ifylld (t.ex. en vilande häst när man ändrar en gammal dag)
+const formHorses = () => state.horses.filter((h) => h.active !== false || Object.values(form.amounts[h.id] ?? {}).some((v) => parseKg(v) > 0));
+
+function currentEntries() {
   const entries = [];
-  for (const h of activeHorses()) {
+  for (const h of formHorses()) {
     for (const m of MEALS) {
       const kg = parseKg(form.amounts[h.id]?.[m.value]);
       if (kg > 0) entries.push({ horse_id: h.id, meal: m.value, kg });
     }
   }
-  const setWarn = (type, text, confirm = false) => { form.warn = { type, text, confirm }; render(); };
-  if (!days.length) return setWarn("err", "Till-datum måste vara samma som eller efter från-datum.");
-  if (!form.feeder) return setWarn("err", "Välj vem som utfodrar.");
-  if (!form.bale) return setWarn("err", "Välj bal (öppna en bal först om ingen finns).");
-  if (!entries.length) return setWarn("err", "Skriv in kg i minst en ruta.");
+  return entries;
+}
 
-  if (!form.warn?.confirm) {
+function updateSum() {
+  const el = $("#sumLine");
+  if (!el) return;
+  const nDays = dateRange(form.from, form.to).length;
+  const perDay = currentEntries().reduce((s, e) => s + e.kg, 0);
+  if (!nDays) { el.textContent = "Välj datum."; return; }
+  const total = nDays * perDay;
+  let txt = `${nDays === 1 ? "1 dag" : nDays + " dagar"} × ${kgTxt(perDay)} = ${kgTxt(total)} totalt`;
+  const weights = form.bales.map((id) => baleWeight(baleById(id))).filter(Boolean);
+  if (total > 0 && weights.length) {
+    const avg = weights.reduce((s, w) => s + w, 0) / weights.length;
+    txt += ` · ungefär ${nf.format(total / avg)} bal${total / avg >= 1.05 ? "ar" : ""}`;
+  }
+  el.textContent = txt;
+}
+
+async function saveFeedings() {
+  const days = dateRange(form.from, form.to);
+  const entries = currentEntries();
+  const setWarn = (type, text, confirm = null) => { form.warn = { type, text, confirm }; render(); };
+  if (!days.length) return setWarn("err", "Till-datum måste vara samma som eller efter från-datum.");
+  if (!form.bales.length) return setWarn("err", "Bocka i vilken bal som användes (öppna en bal först om ingen finns).");
+  if (!entries.length && !form.editDate) return setWarn("err", "Skriv in kg i minst en ruta.");
+
+  const rows = buildRows(days, entries, form.bales);
+  const replacing = form.editDate ? state.feedings.filter((f) => f.date === form.editDate) : [];
+  const others = state.feedings.filter((f) => !replacing.includes(f));
+  const confirmed = form.warn?.confirm;
+
+  // 1) Dubbletter (bara vid ny loggning)
+  if (!form.editDate && confirmed !== "dup" && confirmed !== "over") {
     const daySet = new Set(days);
     const keys = new Set(entries.map((e) => `${e.horse_id}|${e.meal}`));
     const dup = state.feedings.filter((f) => daySet.has(f.date) && keys.has(`${f.horse_id}|${f.meal}`));
     if (dup.length) {
       const dupDays = [...new Set(dup.map((f) => f.date))].sort();
       const list = dupDays.slice(0, 4).map(dateShort).join(", ") + (dupDays.length > 4 ? " m.fl." : "");
-      return setWarn("warn", `Det finns redan ${dup.length} loggade mål för samma häst och mål (${list}). Spara ändå lägger till dem en gång till.`, true);
+      return setWarn("warn", `Det finns redan loggat för samma häst och mål (${list}). Vill du rätta en dag – tryck Ändra på den dagen under Historik. Spara ändå lägger till en gång till.`, "dup");
+    }
+  }
+  // 2) Balen har fått mer än den väger
+  if (confirmed !== "over") {
+    const over = overloadedBales({ bales: state.bales, purchases: state.purchases, feedings: others, extraRows: rows, baleIds: form.bales });
+    if (over.length) {
+      const txt = over.map((o) => `${esc(baleName(o.bale))}: ${kgTxt(o.logged)} av ca ${kgTxt(o.weight)}`).join("<br>");
+      return setWarn("warn", `Balen blir mer än full:<br>${txt}<br>Har ni glömt att öppna en ny bal? Öppna den ovan och bocka i båda balarna.`, "over");
     }
   }
 
-  const rows = days.flatMap((date) => entries.map((e) => ({ ...e, date, bale_id: form.bale, feeder_id: form.feeder })));
   const btn = $("#save");
   btn.disabled = true;
   btn.textContent = "Sparar…";
-  await run(async () => {
+  const editDate = form.editDate;
+  let inserted = [];
+  const ok = await run(async () => {
+    if (editDate) must(await db.from("feedings").delete().eq("date", editDate));
     for (let i = 0; i < rows.length; i += 500) {
-      const { error } = await db.from("feedings").insert(rows.slice(i, i + 500));
-      if (error) throw error;
+      inserted.push(...must(await db.from("feedings").insert(rows.slice(i, i + 500)).select("id")));
     }
-    form.amounts = {};
-    form.warn = null;
-  }, `Sparat: ${rows.length} rader för ${days.length === 1 ? "1 dag" : days.length + " dagar"}`);
+    form.lastSaved = {
+      ids: inserted.map((r) => r.id),
+      restore: editDate ? replacing.map(({ date, meal, horse_id, kg, bale_id, feeder_id }) => ({ date, meal, horse_id, kg, bale_id, feeder_id })) : [],
+      text: editDate ? `${dateSv(editDate)} är ändrad.` : `Sparat för ${days.length === 1 ? dateSv(days[0]) : `${days.length} dagar (${dateShort(days[0])}–${dateShort(days.at(-1))})`}.`,
+    };
+    Object.assign(form, { amounts: {}, warn: null, editDate: null });
+    if (editDate) { form.from = form.to = today(); form.bales = []; }
+  }, editDate ? "Ändringen är sparad" : "Sparat");
+  if (!ok) { btn.disabled = false; btn.textContent = "Spara"; }
+}
+
+async function undoLast() {
+  const last = form.lastSaved;
+  if (!last) return;
+  await run(async () => {
+    for (let i = 0; i < last.ids.length; i += 200) must(await db.from("feedings").delete().in("id", last.ids.slice(i, i + 200)));
+    if (last.restore.length) must(await db.from("feedings").insert(last.restore));
+    form.lastSaved = null;
+  }, "Ångrat");
 }
 
 // ===== Inköp =====
+let editPurchase = null;
 function renderInkop() {
   const left = Object.fromEntries(remainingBales(state.purchases, state.bales).map((x) => [x.purchase.id, x.left]));
+  const p = editPurchase ? purchaseById(editPurchase) : null;
+  if (editPurchase && !p) editPurchase = null;
+  const v = (k, d = "") => esc(p ? (p[k] ?? "") : d);
   app.innerHTML = `
     ${header("Inköp")}
     ${needSetup()}
-    <div class="card">
-      <h2>Nytt inköp</h2>
+    <div class="card" id="pCard">
+      <h2>${p ? "Ändra inköp" : "Nytt inköp"}</h2>
       <div class="grid2">
-        <label><span class="label">Datum</span><input type="date" id="pDate" value="${today()}"></label>
-        <label><span class="label">Betalare</span><select id="pPayer"><option value="">Välj…</option>${state.owners.map((o) => `<option value="${o.id}">${esc(o.name)}</option>`).join("")}</select></label>
-        <label><span class="label">Antal balar</span><input id="pCount" inputmode="numeric" placeholder="t.ex. 10"></label>
-        <label><span class="label">Totalpris (kr)</span><input id="pPrice" inputmode="decimal" placeholder="t.ex. 4500"></label>
-        <label><span class="label">Vikt per bal (kg, valfritt)</span><input id="pWeight" inputmode="decimal" placeholder="vet ej"></label>
-        <label><span class="label">Anteckning</span><input id="pNote" placeholder="t.ex. Hösilage"></label>
+        <label><span class="label">Datum</span><input type="date" id="pDate" value="${p ? p.date : today()}"></label>
+        <label><span class="label">Betalare</span><select id="pPayer"><option value="">Välj…</option>${state.owners.map((o) => `<option value="${o.id}" ${p?.payer_id === o.id ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select></label>
+        <label><span class="label">Antal balar</span><input id="pCount" inputmode="numeric" placeholder="t.ex. 10" value="${v("bale_count")}"></label>
+        <label><span class="label">Totalpris (kr)</span><input id="pPrice" inputmode="decimal" placeholder="t.ex. 4500" value="${p ? kgInput(Number(p.total_price)) : ""}"></label>
+        <label><span class="label">Ca vikt per bal (kg)</span><input id="pWeight" inputmode="decimal" placeholder="t.ex. 400" value="${p?.weight_per_bale ? kgInput(Number(p.weight_per_bale)) : ""}"></label>
+        <label><span class="label">Anteckning</span><input id="pNote" placeholder="t.ex. Hösilage" value="${v("note")}"></label>
       </div>
-      <button class="full" id="pSave" style="margin-top:12px">Spara inköp</button>
+      <p class="muted" style="margin:8px 0 0">Ca vikt behövs inte för uträkningen, men då varnar appen när en bal borde vara slut.</p>
+      <div class="row" style="margin-top:12px">
+        ${p ? `<button class="ghost" id="pCancel">Avbryt</button>` : ""}
+        <button id="pSave">${p ? "Spara ändring" : "Spara inköp"}</button>
+      </div>
     </div>
     <div class="card">
       <h2>Alla inköp</h2>
-      ${state.purchases.length ? [...state.purchases].reverse().map((p) => `
+      ${state.purchases.length ? [...state.purchases].reverse().map((x) => `
         <div class="list-item">
-          <div class="grow"><b>${esc(p.note || "Inköp")}</b> · ${dateShort(p.date)}
-            <div class="muted">${esc(ownerName(p.payer_id))} betalade ${kr(p.total_price)} · ${p.bale_count} balar à ${kr(balePrice(p))}${p.weight_per_bale ? ` · ${nf.format(p.weight_per_bale)} kg/bal` : ""} · ${left[p.id]} oöppnade</div></div>
-          <button class="danger small" data-del="${p.id}">Ta bort</button>
+          <div class="grow"><b>${esc(x.note || "Inköp")}</b> · ${dateShort(x.date)}
+            <div class="muted">${esc(ownerName(x.payer_id))} betalade ${kr(x.total_price)} · ${x.bale_count} balar à ${kr(balePrice(x))}${x.weight_per_bale ? ` · ca ${nf.format(x.weight_per_bale)} kg/bal` : ""} · ${left[x.id]} oöppnade</div></div>
+          <button class="ghost small" data-edit="${x.id}">Ändra</button>
+          <button class="danger small" data-del="${x.id}">Ta bort</button>
         </div>`).join("") : `<p class="muted">Inga inköp än.</p>`}
     </div>`;
 
+  $("#pCancel")?.addEventListener("click", () => { editPurchase = null; render(); });
   $("#pSave").addEventListener("click", () => {
     const row = {
       date: $("#pDate").value || today(),
@@ -304,11 +435,25 @@ function renderInkop() {
     if (!row.payer_id) return toast("Välj betalare");
     if (!row.bale_count) return toast("Fyll i antal balar");
     if (!row.total_price) return toast("Fyll i totalpris");
-    run(async () => { const { error } = await db.from("purchases").insert(row); if (error) throw error; }, "Inköpet är sparat");
+    if (p) {
+      const opened = state.bales.filter((b) => b.purchase_id === p.id).length;
+      if (row.bale_count < opened) return toast(`${opened} balar är redan öppnade från det här inköpet`);
+    }
+    const id = editPurchase;
+    run(async () => {
+      if (id) must(await db.from("purchases").update(row).eq("id", id));
+      else must(await db.from("purchases").insert(row));
+      editPurchase = null;
+    }, id ? "Inköpet är ändrat" : "Inköpet är sparat");
   });
+  $$("[data-edit]").forEach((b) => b.addEventListener("click", () => {
+    editPurchase = b.dataset.edit;
+    render();
+    window.scrollTo(0, 0);
+  }));
   $$("[data-del]").forEach((b) => b.addEventListener("click", () => {
     if (!confirmClick(b)) return;
-    run(async () => { const { error } = await db.from("purchases").delete().eq("id", b.dataset.del); if (error) throw error; }, "Inköpet är borttaget");
+    run(async () => { must(await db.from("purchases").delete().eq("id", b.dataset.del)); }, "Inköpet är borttaget");
   }));
 }
 
@@ -344,43 +489,55 @@ function renderHistorik() {
   for (const f of state.feedings) (byDate[f.date] ??= []).push(f);
   const dates = Object.keys(byDate).sort().reverse();
   const shown = dates.slice(0, histDays);
-  const baleOpts = (sel) => state.bales.map((b) => `<option value="${b.id}" ${b.id === sel ? "selected" : ""}>${esc(baleName(b))}</option>`).join("");
+  const load = kgPerBale(state.feedings);
+  const dayCard = (d) => {
+    const rows = byDate[d];
+    const horseIds = [...new Set(rows.map((f) => f.horse_id))].sort((a, b) => (horseById(a)?.name || "").localeCompare(horseById(b)?.name || ""));
+    const cell = (h, m) => rows.filter((f) => f.horse_id === h && f.meal === m).reduce((s, f) => s + Number(f.kg), 0);
+    const bales = [...new Set(rows.map((f) => f.bale_id))].map(baleById);
+    return `<div class="day">
+      <div class="row" style="align-items:flex-start">
+        <div><b>${dateSv(d)}</b><div class="muted">${kgTxt(rows.reduce((s, f) => s + Number(f.kg), 0))} · ${bales.map((b) => esc(baleName(b))).join(", ")}</div></div>
+        <div style="flex:0 0 auto;display:flex;gap:6px"><button class="ghost small" data-editday="${d}">Ändra</button><button class="danger small" data-delday="${d}">Ta bort</button></div>
+      </div>
+      <table class="mini"><tr><th></th>${MEALS.map((m) => `<th class="num">${m.label.slice(0, 3)}</th>`).join("")}</tr>
+        ${horseIds.map((h) => `<tr><td>${esc(horseById(h)?.name || "?")}</td>${MEALS.map((m) => { const v = cell(h, m.value); return `<td class="num">${v ? nf.format(v) : "–"}</td>`; }).join("")}</tr>`).join("")}
+      </table>
+    </div>`;
+  };
   app.innerHTML = `
-    ${header("Historik", "Ändra kg, byt bal eller ta bort")}
+    ${header("Historik", "Tryck Ändra för att rätta en dag")}
     <div class="card">
-      ${shown.length ? shown.map((d) => `
-        <div class="day-head">${dateSv(d)} <span class="muted">· ${kgTxt(byDate[d].reduce((s, f) => s + Number(f.kg), 0))}</span></div>
-        ${byDate[d].sort((a, b) => a.meal - b.meal || (horseById(a.horse_id)?.name || "").localeCompare(horseById(b.horse_id)?.name || "")).map((f) => `
-          <div class="hist-row">
-            <div><b>${mealLabel(f.meal)}</b> · ${esc(horseById(f.horse_id)?.name || "?")}<div class="muted">${esc(ownerName(f.feeder_id))} utfodrade</div></div>
-            <input inputmode="decimal" value="${String(f.kg).replace(".", ",")}" data-kg="${f.id}" aria-label="kg">
-            <button class="danger small" data-delf="${f.id}">Ta bort</button>
-            <select data-bale="${f.id}">${baleOpts(f.bale_id)}</select>
-          </div>`).join("")}`).join("")
-        : `<p class="muted">Inga utfodringar loggade än.</p>`}
+      ${shown.length ? shown.map(dayCard).join("") : `<p class="muted">Inga utfodringar loggade än.</p>`}
       ${dates.length > histDays ? `<button class="ghost full" id="more" style="margin-top:12px">Visa fler dagar</button>` : ""}
     </div>
     <div class="card">
       <h2>Balar</h2>
-      ${state.bales.length ? [...state.bales].reverse().map((b) => `<div class="list-item"><div class="grow">${esc(baleName(b))}<div class="muted">${b.status === "open" ? "Öppen" : "Slut"} · ${kgTxt(kgOnBale(b.id))} loggat</div></div>
-        ${kgOnBale(b.id) === 0 ? `<button class="danger small" data-delb="${b.id}">Ta bort</button>` : ""}</div>`).join("") : `<p class="muted">Inga balar öppnade än.</p>`}
+      ${state.bales.length ? [...state.bales].reverse().map((b) => `<div class="list-item"><div class="grow">${esc(baleName(b))}<div class="muted">${b.status === "open" ? "Öppen" : "Slut"} · ${loadTxt(b, load[b.id] || 0)}</div></div>
+        ${b.status !== "open" ? `<button class="ghost small" data-reopen="${b.id}">Gör öppen</button>` : ""}
+        ${!load[b.id] ? `<button class="danger small" data-delb="${b.id}">Ta bort</button>` : ""}</div>`).join("") : `<p class="muted">Inga balar öppnade än.</p>`}
+      <p class="muted" style="margin:8px 0 0">En bal som öppnats av misstag och inte har något loggat kan tas bort, då blir den oöppnad igen.</p>
     </div>`;
 
   $("#more")?.addEventListener("click", () => { histDays += 14; render(); });
-  $$("[data-kg]").forEach((inp) => inp.addEventListener("change", () => {
-    const kg = parseKg(inp.value);
-    if (!kg) { toast("Ange kg större än 0 (eller ta bort raden)"); return render(); }
-    run(async () => { const { error } = await db.from("feedings").update({ kg }).eq("id", inp.dataset.kg); if (error) throw error; }, "Ändrat");
-  }));
-  $$("[data-bale]").forEach((s) => s.addEventListener("change", () =>
-    run(async () => { const { error } = await db.from("feedings").update({ bale_id: s.value }).eq("id", s.dataset.bale); if (error) throw error; }, "Bal ändrad")));
-  $$("[data-delf]").forEach((b) => b.addEventListener("click", () => {
+  $$("[data-editday]").forEach((b) => b.addEventListener("click", () => startEditDay(b.dataset.editday)));
+  $$("[data-delday]").forEach((b) => b.addEventListener("click", () => {
     if (!confirmClick(b)) return;
-    run(async () => { const { error } = await db.from("feedings").delete().eq("id", b.dataset.delf); if (error) throw error; }, "Borttaget");
+    const d = b.dataset.delday;
+    const restore = state.feedings.filter((f) => f.date === d).map(({ date, meal, horse_id, kg, bale_id, feeder_id }) => ({ date, meal, horse_id, kg, bale_id, feeder_id }));
+    run(async () => {
+      must(await db.from("feedings").delete().eq("date", d));
+      form.lastSaved = { ids: [], restore, text: `${dateSv(d)} är borttagen.` };
+    }, "Dagen är borttagen – ångra under Utfodra");
   }));
+  $$("[data-reopen]").forEach((b) => b.addEventListener("click", () => run(async () => {
+    const cur = openBale();
+    if (cur) must(await db.from("bales").update({ status: "finished", finished_at: new Date().toISOString() }).eq("id", cur.id));
+    must(await db.from("bales").update({ status: "open", finished_at: null }).eq("id", b.dataset.reopen));
+  }, "Balen är öppen igen")));
   $$("[data-delb]").forEach((b) => b.addEventListener("click", () => {
     if (!confirmClick(b)) return;
-    run(async () => { const { error } = await db.from("bales").delete().eq("id", b.dataset.delb); if (error) throw error; }, "Balen är borttagen");
+    run(async () => { must(await db.from("bales").delete().eq("id", b.dataset.delb)); }, "Balen är borttagen");
   }));
 }
 
@@ -415,26 +572,26 @@ function renderInstallningar() {
   $("#oAdd").addEventListener("click", () => {
     const name = $("#oName").value.trim();
     if (!name) return toast("Skriv ett namn");
-    run(async () => { const { error } = await db.from("owners").insert({ name, phone: $("#oPhone").value.trim() || null }); if (error) throw error; }, "Ägare tillagd");
+    run(async () => { must(await db.from("owners").insert({ name, phone: $("#oPhone").value.trim() || null })); }, "Ägare tillagd");
   });
   $("#hAdd").addEventListener("click", () => {
     const name = $("#hName").value.trim();
     const owner_id = $("#hOwner").value;
     if (!name) return toast("Skriv hästens namn");
     if (!owner_id) return toast("Välj ägare");
-    run(async () => { const { error } = await db.from("horses").insert({ name, owner_id }); if (error) throw error; }, "Häst tillagd");
+    run(async () => { must(await db.from("horses").insert({ name, owner_id })); }, "Häst tillagd");
   });
   $$("[data-toggle]").forEach((b) => b.addEventListener("click", () => {
     const h = horseById(b.dataset.toggle);
-    run(async () => { const { error } = await db.from("horses").update({ active: h.active === false }).eq("id", h.id); if (error) throw error; });
+    run(async () => { must(await db.from("horses").update({ active: h.active === false }).eq("id", h.id)); });
   }));
   $$("[data-delh]").forEach((b) => b.addEventListener("click", () => {
     if (!confirmClick(b)) return;
-    run(async () => { const { error } = await db.from("horses").delete().eq("id", b.dataset.delh); if (error) throw error; }, "Hästen är borttagen");
+    run(async () => { must(await db.from("horses").delete().eq("id", b.dataset.delh)); }, "Hästen är borttagen");
   }));
   $$("[data-delo]").forEach((b) => b.addEventListener("click", () => {
     if (!confirmClick(b)) return;
-    run(async () => { const { error } = await db.from("owners").delete().eq("id", b.dataset.delo); if (error) throw error; }, "Ägaren är borttagen");
+    run(async () => { must(await db.from("owners").delete().eq("id", b.dataset.delo)); }, "Ägaren är borttagen");
   }));
 }
 
