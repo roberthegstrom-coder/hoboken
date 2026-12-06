@@ -708,6 +708,16 @@ function renderInstallningar() {
           ? `<p class="muted" style="margin-top:0">Få Höboken som ett eget program med ikon, utan adressfält.</p><button class="full" id="installBtn">Installera Höboken</button>`
           : `<p class="muted" style="margin:0">I Edge eller Chrome på Windows: klicka på installera-ikonen till höger i adressfältet, eller menyn ⋯ → Appar → Installera Höboken. På iPhone: Dela → Lägg till på hemskärmen.</p>`}
     </div>
+    <div class="card danger-card">
+      <h2>Radera</h2>
+      <p class="muted" style="margin-top:0">Går inte att ångra. En Excel-fil med all data laddas ner automatiskt först, som säkerhetskopia.</p>
+      <label class="check" style="margin-bottom:8px"><input type="radio" name="wipeWhat" value="log" checked>
+        <span><b>Utfodringar, balar och inköp</b><br><span class="muted">Ägare och hästar finns kvar – bra för att börja om på en ny säsong</span></span></label>
+      <label class="check"><input type="radio" name="wipeWhat" value="all">
+        <span><b>Allt</b><br><span class="muted">Även ägare och hästar – appen blir helt tom</span></span></label>
+      <label style="display:block;margin-top:10px"><span class="label">Skriv RADERA för att bekräfta</span><input id="wipeConfirm" autocomplete="off" placeholder="RADERA"></label>
+      <button class="danger full" id="wipeBtn" style="margin-top:10px" disabled>Radera</button>
+    </div>
     <div class="card">
       <h2>Stallkod</h2>
       <p class="muted" style="margin-top:0">Bara de som har stallkoden kan se och ändra. Ge koden bara till stallet.</p>
@@ -721,6 +731,32 @@ function renderInstallningar() {
     await p.userChoice.catch(() => {});
     window.hbInstallPrompt = null;
     render();
+  });
+  $("#wipeConfirm").addEventListener("input", (e) => {
+    $("#wipeBtn").disabled = e.target.value.trim().toUpperCase() !== "RADERA";
+  });
+  $("#wipeBtn").addEventListener("click", async (e) => {
+    if ($("#wipeConfirm").value.trim().toUpperCase() !== "RADERA") return;
+    const all = $("input[name=wipeWhat]:checked").value === "all";
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "Sparar säkerhetskopia…";
+    try {
+      await downloadExcel(state, today(), STOCK_MODE);
+    } catch (err) {
+      console.error(err);
+      toast("Kunde inte spara säkerhetskopian – inget raderades");
+      btn.disabled = false;
+      btn.textContent = "Radera";
+      return;
+    }
+    btn.textContent = "Raderar…";
+    const tables = all ? ["feedings", "bales", "purchases", "horses", "owners"] : ["feedings", "bales", "purchases"];
+    await run(async () => {
+      for (const t of tables) must(await db.from(t).delete().not("id", "is", null));
+      Object.assign(form, { amounts: {}, bales: [], baleMode: "auto", editDate: null, warn: null, lastSaved: null, showBales: false });
+      try { localStorage.removeItem("hb_feeder"); } catch {}
+    }, all ? "Allt är raderat" : "Utfodringar, balar och inköp är raderade");
   });
   $("#forget").addEventListener("click", (e) => {
     if (!confirmClick(e.target, "Säker? Tryck igen")) return;
