@@ -184,6 +184,19 @@ export function rebaleChanges(feedings, bales) {
   return out;
 }
 
+/** Kostnad i kr för varje utfodringsrad: radens andel av balens loggade kg × balens pris. */
+export function feedingCosts({ feedings, bales, purchases }) {
+  const load = kgPerBale(feedings);
+  const pById = Object.fromEntries(purchases.map((p) => [p.id, p]));
+  const priceByBale = Object.fromEntries(bales.map((b) => [b.id, balePrice(pById[b.purchase_id])]));
+  const out = {};
+  for (const f of feedings) {
+    const total = load[f.bale_id];
+    out[f.id] = total > 0 ? ((priceByBale[f.bale_id] ?? 0) * num(f.kg)) / total : 0;
+  }
+  return out;
+}
+
 /** Loggade kg per bal (valfritt med extra rader som ännu inte sparats). */
 export function kgPerBale(feedings, extraRows = []) {
   const out = {};

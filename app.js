@@ -1,5 +1,6 @@
 import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
 import { SUPABASE_URL, SUPABASE_KEY } from "./config.js";
+import { downloadExcel } from "./excel.js";
 import {
   MEALS, mealLabel, parseKg, dateRange, balePrice, buildRows, kgPerBale, overloadedBales,
   balesInOrder, baleForDate, buildRowsByDate, rebaleChanges,
@@ -512,6 +513,22 @@ function renderInkop() {
   }));
 }
 
+// ===== Excel =====
+const excelCard = () => `<div class="card"><div class="row" style="align-items:center">
+  <div><b>Excel-fil</b><div class="muted">Saldo, utfodringar, inköp, balar och kostnad per häst och månad</div></div>
+  <button class="ghost" id="excelBtn" style="flex:0 0 auto">Ladda ner</button></div></div>`;
+function bindExcel() {
+  $("#excelBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "Skapar…";
+    try { await downloadExcel(state, today()); toast("Excel-filen är nedladdad"); }
+    catch (err) { console.error(err); toast("Kunde inte skapa Excel-filen. Kolla nätet och försök igen."); }
+    btn.disabled = false;
+    btn.textContent = "Ladda ner";
+  });
+}
+
 // ===== Saldo =====
 function renderSaldo() {
   const r = computeBalances(state);
@@ -547,7 +564,9 @@ function renderSaldo() {
     </div>` : ""}
     ${horseCosts.length ? `<div class="card"><h2>Kostnad per häst</h2><table>${horseCosts.map((x) => `<tr><td>${esc(x.h.name)} <span class="muted">${esc(ownerName(x.h.owner_id))}</span></td><td class="num">${kr(x.c)}</td></tr>`).join("")}</table></div>` : ""}
     ${stockTotal > 0 ? `<div class="card"><h2>Hö i lager (ej fördelat än)</h2><table>${r.owners.filter((x) => x.inStock > 0).map((x) => `<tr><td>${esc(x.owner.name)} har betalat</td><td class="num">${kr(x.inStock)}</td></tr>`).join("")}</table>
-      <p class="muted" style="margin:10px 0 0">Räknas in i saldot när balarna börjar användas.</p></div>` : ""}`;
+      <p class="muted" style="margin:10px 0 0">Räknas in i saldot när balarna börjar användas.</p></div>` : ""}
+    ${excelCard()}`;
+  bindExcel();
 }
 
 // ===== Historik =====
@@ -577,6 +596,7 @@ function renderHistorik() {
   app.innerHTML = `
     ${header("Historik", "Tryck Ändra för att rätta en dag")}
     ${undoBar()}
+    ${excelCard()}
     <div class="card">
       ${shown.length ? shown.map(dayCard).join("") : `<p class="muted">Inga utfodringar loggade än.</p>`}
       ${dates.length > histDays ? `<button class="ghost full" id="more" style="margin-top:12px">Visa fler dagar</button>` : ""}
@@ -592,6 +612,7 @@ function renderHistorik() {
     </div>`;
 
   $("#more")?.addEventListener("click", () => { histDays += 14; render(); });
+  bindExcel();
   $$("[data-editday]").forEach((b) => b.addEventListener("click", () => startEditDay(b.dataset.editday)));
   $$("[data-delday]").forEach((b) => b.addEventListener("click", () => {
     if (!confirmClick(b)) return;

@@ -1,7 +1,7 @@
 // Gör Höboken installerbar och snabb att starta. Appens egna filer hämtas från nätet i första hand
 // (så att uppdateringar syns direkt) och från cachen om nätet saknas. Datan från databasen cachas aldrig.
-const CACHE = "hoboken-v1";
-const SHELL = ["./", "./index.html", "./app.js", "./calc.js", "./config.js", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
+const CACHE = "hoboken-v2";
+const SHELL = ["./", "./index.html", "./app.js", "./calc.js", "./config.js", "./excel.js", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
