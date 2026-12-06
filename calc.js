@@ -146,6 +146,44 @@ export function buildRows(days, entries, baleIds) {
   return rows;
 }
 
+/** Balar sorterade i den ordning de öppnades (datum, sedan klockslag). */
+export function balesInOrder(bales) {
+  return [...bales].sort((a, b) =>
+    String(a.opened_date).localeCompare(String(b.opened_date)) || String(a.opened_at ?? "").localeCompare(String(b.opened_at ?? "")));
+}
+
+/** Den bal som var öppen ett visst datum: den senast öppnade med öppningsdatum <= datum. */
+export function baleForDate(bales, date) {
+  let found = null;
+  for (const b of balesInOrder(bales)) {
+    if (String(b.opened_date) <= date) found = b;
+    else break;
+  }
+  return found;
+}
+
+/** Rader där varje dag kopplas till den bal som var öppen den dagen. Returnerar { rows, missing: [datum utan bal] }. */
+export function buildRowsByDate(days, entries, bales) {
+  const rows = [];
+  const missing = [];
+  for (const date of days) {
+    const b = baleForDate(bales, date);
+    if (!b) { if (entries.length) missing.push(date); continue; }
+    for (const e of entries) rows.push({ date, horse_id: e.horse_id, meal: e.meal, kg: e.kg, bale_id: b.id });
+  }
+  return { rows, missing };
+}
+
+/** Utfodringar som ligger på en annan bal än den som var öppen det datumet. */
+export function rebaleChanges(feedings, bales) {
+  const out = [];
+  for (const f of feedings) {
+    const b = baleForDate(bales, f.date);
+    if (b && b.id !== f.bale_id) out.push({ id: f.id, from: f.bale_id, to: b.id });
+  }
+  return out;
+}
+
 /** Loggade kg per bal (valfritt med extra rader som ännu inte sparats). */
 export function kgPerBale(feedings, extraRows = []) {
   const out = {};

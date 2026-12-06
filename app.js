@@ -2,6 +2,7 @@ import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { SUPABASE_URL, SUPABASE_KEY } from "./config.js";
 import {
   MEALS, mealLabel, parseKg, dateRange, balePrice, buildRows, kgPerBale, overloadedBales,
+  balesInOrder, baleForDate, buildRowsByDate, rebaleChanges,
   computeBalances, remainingBales, recentConsumption,
 } from "./calc.js";
 
@@ -69,7 +70,7 @@ async function load() {
     fetchAll("owners", "name"),
     fetchAll("horses", "name"),
     fetchAll("purchases", "date"),
-    fetchAll("bales", "opened_at"),
+    fetchAll("bales", "opened_date"),
     fetchAll("feedings", "date"),
   ]);
   Object.assign(state, { owners, horses, purchases, bales, feedings, loaded: true });
@@ -100,7 +101,7 @@ const baleWeight = (b) => Number(purchaseById(b?.purchase_id)?.weight_per_bale) 
 const baleName = (b) => {
   if (!b) return "Okänd bal";
   const p = purchaseById(b.purchase_id);
-  const nr = state.bales.filter((x) => x.purchase_id === b.purchase_id).sort((x, y) => x.opened_at.localeCompare(y.opened_at)).findIndex((x) => x.id === b.id) + 1;
+  const nr = balesInOrder(state.bales.filter((x) => x.purchase_id === b.purchase_id)).findIndex((x) => x.id === b.id) + 1;
   return `${p?.note || "Inköp"} ${p ? dateShort(p.date) : ""} · bal ${nr}`;
 };
 const loadTxt = (b, load) => {
@@ -120,7 +121,15 @@ function needSetup() {
 
 // ===== Utfodra =====
 // editDate: när satt ersätter Spara allt som är loggat den dagen (rätta fel).
-const form = { from: null, to: null, bales: [], amounts: {}, warn: null, editDate: null, lastSaved: null };
+// baleMode "auto": varje dag kopplas till balen som var öppen då (enligt öppningsdatum).
+// baleMode "manual": de ibockade balarna används och mängden delas lika på dem.
+const form = { from: null, to: null, bales: [], baleMode: "auto", amounts: {}, warn: null, editDate: null, lastSaved: null };
+
+// Balar som "auto" använder för datumen i formuläret
+function autoBaleIds() {
+  return [...new Set(dateRange(form.from, form.to).map((d) => baleForDate(state.bales, d)?.id).filter(Boolean))];
+}
+const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 
 function startEditDay(date) {
   const rows = state.feedings.filter((f) => f.date === date);
@@ -132,7 +141,9 @@ function startEditDay(date) {
     a[f.meal] = (a[f.meal] ?? 0) + Number(f.kg);
   }
   for (const h of Object.keys(form.amounts)) for (const m of Object.keys(form.amounts[h])) form.amounts[h][m] = kgInput(form.amounts[h][m]);
-  form.bales = [...new Set(rows.map((f) => f.bale_id))];
+  const existing = [...new Set(rows.map((f) => f.bale_id))];
+  form.baleMode = sameSet(existing, autoBaleIds()) ? "auto" : "manual";
+  form.bales = form.baleMode === "auto" ? [] : existing;
   form.warn = null;
   form.lastSaved = null;
   if (current() !== "utfodra") location.hash = "#utfodra";
@@ -141,7 +152,7 @@ function startEditDay(date) {
 }
 
 function cancelEdit() {
-  Object.assign(form, { editDate: null, from: today(), to: today(), amounts: {}, warn: null, bales: [] });
+  Object.assign(form, { editDate: null, from: today(), to: today(), amounts: {}, warn: null, bales: [], baleMode: "auto" });
   render();
 }
 
@@ -156,14 +167,15 @@ function renderUtfodra() {
   const maxRecent = Math.max(1, ...Object.values(recent));
   const horses = formHorses();
   form.bales = form.bales.filter((id) => baleById(id));
-  if (!form.bales.length && ob && !form.editDate) form.bales = [ob.id];
+  if (form.baleMode === "manual" && !form.bales.length) form.baleMode = "auto";
+  const chosen = form.baleMode === "auto" ? autoBaleIds() : form.bales;
 
   const obOver = ob && baleWeight(ob) && load[ob.id] > baleWeight(ob) * 1.1;
   const obPct = ob && baleWeight(ob) ? Math.min(100, ((load[ob.id] || 0) / baleWeight(ob)) * 100) : 0;
 
   // Balar att välja bland: de 6 senaste + de som redan är valda
   const recentBales = [...state.bales].reverse().slice(0, 6);
-  const choosable = [...recentBales, ...form.bales.map(baleById).filter((b) => b && !recentBales.includes(b))];
+  const choosable = [...recentBales, ...chosen.map(baleById).filter((b) => b && !recentBales.includes(b))];
 
   app.innerHTML = `
     ${header("Utfodra", new Date().toLocaleDateString("sv-SE", { weekday: "long", day: "numeric", month: "long" }))}
@@ -177,10 +189,11 @@ function renderUtfodra() {
       <div style="margin-top:10px">
         ${left.length ? `<select id="newBalePurchase">${left.map((x) =>
             `<option value="${x.purchase.id}" data-left="${x.left}">${esc(x.purchase.note || "Inköp")} ${dateShort(x.purchase.date)} · ${x.left} kvar · ${kr(balePrice(x.purchase))}/bal</option>`).join("")}</select>
-            <div class="row" style="margin-top:8px">
-              <label class="row" style="flex:0 0 auto;gap:6px;color:#cfdcd5;font-size:14px">Antal <input id="newBaleCount" inputmode="numeric" value="1" style="width:56px;text-align:center"></label>
-              <button class="light" id="openBale">+ Ny bal öppnad</button>
-            </div>`
+            <div class="open-row">
+              <label><span class="label" style="color:#cfdcd5">Öppnad</span><input type="date" id="newBaleDate" value="${today()}" max="${today()}"></label>
+              <label><span class="label" style="color:#cfdcd5">Antal</span><input id="newBaleCount" inputmode="numeric" value="1" style="text-align:center"></label>
+            </div>
+            <button class="light full" id="openBale" style="margin-top:8px">+ Ny bal öppnad</button>`
           : `<div class="muted">Inga oöppnade balar. Lägg in ett inköp under Inköp.</div>`}
       </div>
     </div>
@@ -204,9 +217,11 @@ function renderUtfodra() {
 
       <span class="label" style="margin-top:14px">Balar som användes</span>
       ${choosable.length ? `<div class="checks">${choosable.map((b) => `
-        <label class="check"><input type="checkbox" value="${b.id}" ${form.bales.includes(b.id) ? "checked" : ""}>
-          <span><b>${esc(baleName(b))}</b>${b.status === "open" ? " · öppen" : ""}<br><span class="muted">${loadTxt(b, load[b.id] || 0)}</span></span></label>`).join("")}</div>
-        <p class="muted" style="margin:6px 0 0">Bocka i flera om en ny bal öppnades under perioden – mängden delas lika på dem.</p>`
+        <label class="check"><input type="checkbox" value="${b.id}" ${chosen.includes(b.id) ? "checked" : ""}>
+          <span><b>${esc(baleName(b))}</b>${b.status === "open" ? " · öppen" : ""}<br><span class="muted">Öppnad ${dateShort(b.opened_date)} · ${loadTxt(b, load[b.id] || 0)}</span></span></label>`).join("")}</div>
+        <p class="muted" style="margin:6px 0 0">${form.baleMode === "auto"
+          ? "Väljs automatiskt efter när balarna öppnades – varje dag hamnar på balen som var öppen då. Bocka själv om du vill välja."
+          : `Du har valt själv: mängden delas lika på de ibockade balarna. <button class="ghost small" id="autoBales">Välj efter datum</button>`}</p>`
         : `<p class="muted">Öppna en bal först (ovan).</p>`}
 
       <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center">
@@ -222,7 +237,7 @@ function renderUtfodra() {
       <p class="muted" id="sumLine" style="margin:12px 0 8px"></p>
       ${form.warn ? `<div class="msg ${form.warn.type}" id="formWarn">${form.warn.text}</div>` : ""}
       <button class="full" id="save" style="margin-top:10px">${form.warn?.confirm ? "Spara ändå" : form.editDate ? "Spara ändringen" : "Spara"}</button>
-      ${form.lastSaved ? `<div class="msg ok">${esc(form.lastSaved.text)} <button class="ghost small" id="undo" style="margin-left:6px">Ångra</button></div>` : ""}
+      ${undoBar()}
     </div>`;
 
   updateSum();
@@ -232,20 +247,21 @@ function renderUtfodra() {
     const pid = sel.value;
     const max = Number(sel.selectedOptions[0].dataset.left);
     const n = Math.round(parseKg($("#newBaleCount").value));
+    const date = $("#newBaleDate").value || today();
     if (!n) return toast("Ange antal balar");
+    if (date > today()) return toast("Datumet kan inte vara i framtiden");
     if (n > max) return toast(`Det finns bara ${max} kvar från det inköpet`);
     run(async () => {
-      const prev = openBale();
-      if (prev) must(await db.from("bales").update({ status: "finished", finished_at: new Date().toISOString() }).eq("id", prev.id));
-      const t0 = Date.now();
+      const t0 = date === today() ? Date.now() : new Date(date + "T12:00:00").getTime();
       const rows = Array.from({ length: n }, (_, i) => ({
         purchase_id: pid,
-        status: i === n - 1 ? "open" : "finished",
+        status: "finished",
+        opened_date: date,
         opened_at: new Date(t0 + i).toISOString(),
-        finished_at: i === n - 1 ? null : new Date(t0 + i).toISOString(),
       }));
       const created = must(await db.from("bales").insert(rows).select());
-      form.bales = created.map((b) => b.id);
+      await normalizeOpen();
+      if (n > 1) { form.baleMode = "manual"; form.bales = created.map((b) => b.id); }
       form.warn = null;
     }, n === 1 ? "Ny bal öppnad" : `${n} balar öppnade`);
   });
@@ -260,8 +276,9 @@ function renderUtfodra() {
   $("#fTo").addEventListener("change", (e) => { form.to = e.target.value || form.from; form.warn = null; render(); });
   $$(".checks input").forEach((c) => c.addEventListener("change", () => {
     form.bales = $$(".checks input:checked").map((x) => x.value);
-    clearWarn();
-    updateSum();
+    form.baleMode = "manual";
+    form.warn = null;
+    render();
   }));
   $$(".meals input").forEach((inp) => inp.addEventListener("input", () => {
     (form.amounts[inp.dataset.h] ??= {})[inp.dataset.m] = inp.value;
@@ -280,8 +297,9 @@ function renderUtfodra() {
     toast(`Ifyllt från ${dateSv(last.date)}`);
     render();
   });
+  $("#autoBales")?.addEventListener("click", () => { form.baleMode = "auto"; form.bales = []; form.warn = null; render(); });
   $("#save").addEventListener("click", saveFeedings);
-  $("#undo")?.addEventListener("click", undoLast);
+  bindUndo();
 }
 
 function clearWarn() {
@@ -313,7 +331,7 @@ function updateSum() {
   if (!nDays) { el.textContent = "Välj datum."; return; }
   const total = nDays * perDay;
   let txt = `${nDays === 1 ? "1 dag" : nDays + " dagar"} × ${kgTxt(perDay)} = ${kgTxt(total)} totalt`;
-  const weights = form.bales.map((id) => baleWeight(baleById(id))).filter(Boolean);
+  const weights = (form.baleMode === "auto" ? autoBaleIds() : form.bales).map((id) => baleWeight(baleById(id))).filter(Boolean);
   if (total > 0 && weights.length) {
     const avg = weights.reduce((s, w) => s + w, 0) / weights.length;
     txt += ` · ungefär ${nf.format(total / avg)} bal${total / avg >= 1.05 ? "ar" : ""}`;
@@ -326,10 +344,18 @@ async function saveFeedings() {
   const entries = currentEntries();
   const setWarn = (type, text, confirm = null) => { form.warn = { type, text, confirm }; render(); };
   if (!days.length) return setWarn("err", "Till-datum måste vara samma som eller efter från-datum.");
-  if (!form.bales.length) return setWarn("err", "Bocka i vilken bal som användes (öppna en bal först om ingen finns).");
+  if (form.baleMode === "manual" && !form.bales.length) return setWarn("err", "Bocka i vilken bal som användes.");
   if (!entries.length && !form.editDate) return setWarn("err", "Skriv in kg i minst en ruta.");
 
-  const rows = buildRows(days, entries, form.bales);
+  let rows;
+  if (form.baleMode === "auto") {
+    const r = buildRowsByDate(days, entries, state.bales);
+    if (r.missing.length) {
+      const list = r.missing.slice(0, 3).map(dateShort).join(", ") + (r.missing.length > 3 ? " m.fl." : "");
+      return setWarn("err", `Ingen bal var öppnad: ${list} – öppna en bal med rätt datum ovan, eller ändra öppningsdatum under Historik → Balar.`);
+    }
+    rows = r.rows;
+  } else rows = buildRows(days, entries, form.bales);
   const replacing = form.editDate ? state.feedings.filter((f) => f.date === form.editDate) : [];
   const others = state.feedings.filter((f) => !replacing.includes(f));
   const confirmed = form.warn?.confirm;
@@ -347,7 +373,7 @@ async function saveFeedings() {
   }
   // 2) Balen har fått mer än den väger
   if (confirmed !== "over") {
-    const over = overloadedBales({ bales: state.bales, purchases: state.purchases, feedings: others, extraRows: rows, baleIds: form.bales });
+    const over = overloadedBales({ bales: state.bales, purchases: state.purchases, feedings: others, extraRows: rows, baleIds: [...new Set(rows.map((r) => r.bale_id))] });
     if (over.length) {
       const txt = over.map((o) => `${esc(baleName(o.bale))}: ${kgTxt(o.logged)} av ca ${kgTxt(o.weight)}`).join("<br>");
       return setWarn("warn", `Balen blir mer än full:<br>${txt}<br>Har ni glömt att öppna en ny bal? Öppna den ovan och bocka i båda balarna.`, "over");
@@ -364,25 +390,51 @@ async function saveFeedings() {
     for (let i = 0; i < rows.length; i += 500) {
       inserted.push(...must(await db.from("feedings").insert(rows.slice(i, i + 500)).select("id")));
     }
+    const ids = inserted.map((r) => r.id);
+    const restore = editDate ? replacing.map(stripFeeding) : [];
     form.lastSaved = {
-      ids: inserted.map((r) => r.id),
-      restore: editDate ? replacing.map(({ date, meal, horse_id, kg, bale_id, feeder_id }) => ({ date, meal, horse_id, kg, bale_id, feeder_id })) : [],
+      undo: () => undoInsert(ids, restore),
       text: editDate ? `${dateSv(editDate)} är ändrad.` : `Sparat för ${days.length === 1 ? dateSv(days[0]) : `${days.length} dagar (${dateShort(days[0])}–${dateShort(days.at(-1))})`}.`,
     };
     Object.assign(form, { amounts: {}, warn: null, editDate: null });
-    if (editDate) { form.from = form.to = today(); form.bales = []; }
+    if (editDate) { form.from = form.to = today(); form.bales = []; form.baleMode = "auto"; }
   }, editDate ? "Ändringen är sparad" : "Sparat");
   if (!ok) { btn.disabled = false; btn.textContent = "Spara"; }
 }
 
+const stripFeeding = ({ date, meal, horse_id, kg, bale_id, feeder_id }) => ({ date, meal, horse_id, kg, bale_id, feeder_id });
+
+async function undoInsert(ids, restore) {
+  for (let i = 0; i < ids.length; i += 200) must(await db.from("feedings").delete().in("id", ids.slice(i, i + 200)));
+  for (let i = 0; i < restore.length; i += 500) must(await db.from("feedings").insert(restore.slice(i, i + 500)));
+}
+
+// Flytta utfodringar till andra balar: changes = [{id, to}]
+async function moveFeedings(changes) {
+  const byBale = {};
+  for (const c of changes) (byBale[c.to] ??= []).push(c.id);
+  for (const [bale, ids] of Object.entries(byBale)) {
+    for (let i = 0; i < ids.length; i += 200) must(await db.from("feedings").update({ bale_id: bale }).in("id", ids.slice(i, i + 200)));
+  }
+}
+
+// Den senast öppnade balen (efter datum) är "öppen", övriga är slut.
+async function normalizeOpen() {
+  const bales = must(await db.from("bales").select("id,status,opened_date,opened_at"));
+  const latest = balesInOrder(bales).at(-1);
+  for (const b of bales) {
+    const want = b.id === latest?.id ? "open" : "finished";
+    if (b.status !== want) must(await db.from("bales").update({ status: want, finished_at: want === "open" ? null : new Date().toISOString() }).eq("id", b.id));
+  }
+}
+
+const undoBar = () => form.lastSaved ? `<div class="msg ok" id="undoBar">${esc(form.lastSaved.text)} <button class="ghost small" id="undo" style="margin-left:6px">Ångra</button></div>` : "";
+function bindUndo() { $("#undo")?.addEventListener("click", undoLast); }
+
 async function undoLast() {
   const last = form.lastSaved;
   if (!last) return;
-  await run(async () => {
-    for (let i = 0; i < last.ids.length; i += 200) must(await db.from("feedings").delete().in("id", last.ids.slice(i, i + 200)));
-    if (last.restore.length) must(await db.from("feedings").insert(last.restore));
-    form.lastSaved = null;
-  }, "Ångrat");
+  await run(async () => { await last.undo(); form.lastSaved = null; }, "Ångrat");
 }
 
 // ===== Inköp =====
@@ -490,6 +542,7 @@ function renderHistorik() {
   const dates = Object.keys(byDate).sort().reverse();
   const shown = dates.slice(0, histDays);
   const load = kgPerBale(state.feedings);
+  const changes = rebaleChanges(state.feedings, state.bales);
   const dayCard = (d) => {
     const rows = byDate[d];
     const horseIds = [...new Set(rows.map((f) => f.horse_id))].sort((a, b) => (horseById(a)?.name || "").localeCompare(horseById(b)?.name || ""));
@@ -507,16 +560,19 @@ function renderHistorik() {
   };
   app.innerHTML = `
     ${header("Historik", "Tryck Ändra för att rätta en dag")}
+    ${undoBar()}
     <div class="card">
       ${shown.length ? shown.map(dayCard).join("") : `<p class="muted">Inga utfodringar loggade än.</p>`}
       ${dates.length > histDays ? `<button class="ghost full" id="more" style="margin-top:12px">Visa fler dagar</button>` : ""}
     </div>
-    <div class="card">
+    <div class="card" id="balesCard">
       <h2>Balar</h2>
-      ${state.bales.length ? [...state.bales].reverse().map((b) => `<div class="list-item"><div class="grow">${esc(baleName(b))}<div class="muted">${b.status === "open" ? "Öppen" : "Slut"} · ${loadTxt(b, load[b.id] || 0)}</div></div>
-        ${b.status !== "open" ? `<button class="ghost small" data-reopen="${b.id}">Gör öppen</button>` : ""}
+      ${changes.length ? `<div class="msg warn" style="margin:0 0 10px">${changes.length} ${changes.length === 1 ? "loggning" : "loggningar"} ligger på en annan bal än den som var öppen den dagen.
+        <button class="small" id="rebale" style="margin-top:8px;display:block">Koppla om efter öppningsdatum</button></div>` : ""}
+      ${state.bales.length ? balesInOrder(state.bales).reverse().map((b) => `<div class="list-item"><div class="grow">${esc(baleName(b))}<div class="muted">${b.status === "open" ? "Öppen" : "Slut"} · ${loadTxt(b, load[b.id] || 0)}</div></div>
+        <label class="bale-date"><span class="label">Öppnad</span><input type="date" value="${b.opened_date}" max="${today()}" data-bdate="${b.id}"></label>
         ${!load[b.id] ? `<button class="danger small" data-delb="${b.id}">Ta bort</button>` : ""}</div>`).join("") : `<p class="muted">Inga balar öppnade än.</p>`}
-      <p class="muted" style="margin:8px 0 0">En bal som öppnats av misstag och inte har något loggat kan tas bort, då blir den oöppnad igen.</p>
+      <p class="muted" style="margin:8px 0 0">Ändra datumet om en bal öppnades en annan dag. En bal som öppnats av misstag och inte har något loggat kan tas bort, då blir den oöppnad igen.</p>
     </div>`;
 
   $("#more")?.addEventListener("click", () => { histDays += 14; render(); });
@@ -524,20 +580,35 @@ function renderHistorik() {
   $$("[data-delday]").forEach((b) => b.addEventListener("click", () => {
     if (!confirmClick(b)) return;
     const d = b.dataset.delday;
-    const restore = state.feedings.filter((f) => f.date === d).map(({ date, meal, horse_id, kg, bale_id, feeder_id }) => ({ date, meal, horse_id, kg, bale_id, feeder_id }));
+    const restore = state.feedings.filter((f) => f.date === d).map(stripFeeding);
     run(async () => {
       must(await db.from("feedings").delete().eq("date", d));
-      form.lastSaved = { ids: [], restore, text: `${dateSv(d)} är borttagen.` };
-    }, "Dagen är borttagen – ångra under Utfodra");
+      form.lastSaved = { undo: () => undoInsert([], restore), text: `${dateSv(d)} är borttagen.` };
+    }, "Dagen är borttagen");
   }));
-  $$("[data-reopen]").forEach((b) => b.addEventListener("click", () => run(async () => {
-    const cur = openBale();
-    if (cur) must(await db.from("bales").update({ status: "finished", finished_at: new Date().toISOString() }).eq("id", cur.id));
-    must(await db.from("bales").update({ status: "open", finished_at: null }).eq("id", b.dataset.reopen));
-  }, "Balen är öppen igen")));
+  bindUndo();
+  $("#rebale")?.addEventListener("click", (e) => {
+    if (!confirmClick(e.target, "Säker? Tryck igen")) return;
+    const back = changes.map((c) => ({ id: c.id, to: c.from }));
+    run(async () => {
+      await moveFeedings(changes);
+      form.lastSaved = { undo: () => moveFeedings(back), text: `${changes.length} loggningar kopplades om efter öppningsdatum.` };
+    }, "Omkopplat");
+  });
+  $$("[data-bdate]").forEach((inp) => inp.addEventListener("change", () => {
+    const d = inp.value;
+    if (!d || d > today()) { toast("Välj ett datum som inte är i framtiden"); return render(); }
+    const b = baleById(inp.dataset.bdate);
+    const old = { opened_date: b.opened_date, opened_at: b.opened_at };
+    run(async () => {
+      must(await db.from("bales").update({ opened_date: d, opened_at: new Date(d + "T12:00:00").toISOString() }).eq("id", b.id));
+      await normalizeOpen();
+      form.lastSaved = { undo: async () => { must(await db.from("bales").update(old).eq("id", b.id)); await normalizeOpen(); }, text: `Öppningsdatum ändrat till ${dateSv(d)}.` };
+    }, "Datum ändrat");
+  }));
   $$("[data-delb]").forEach((b) => b.addEventListener("click", () => {
     if (!confirmClick(b)) return;
-    run(async () => { must(await db.from("bales").delete().eq("id", b.dataset.delb)); }, "Balen är borttagen");
+    run(async () => { must(await db.from("bales").delete().eq("id", b.dataset.delb)); await normalizeOpen(); }, "Balen är borttagen");
   }));
 }
 
