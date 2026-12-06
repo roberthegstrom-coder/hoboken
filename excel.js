@@ -4,7 +4,7 @@ import { MEALS, mealLabel, balePrice, computeBalances, remainingBales, feedingCo
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const r0 = (n) => Math.round(Number(n) || 0);
 
-export async function downloadExcel(state, today) {
+export async function downloadExcel(state, today, stockMode = "none") {
   const XLSX = await import("https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm");
   const { owners, horses, purchases, bales, feedings } = state;
   const ownerName = (id) => owners.find((o) => o.id === id)?.name ?? "";
@@ -18,7 +18,7 @@ export async function downloadExcel(state, today) {
     return `${p?.note || "Inköp"} ${p?.date ?? ""} bal ${baleNr(b)}`;
   };
 
-  const bal = computeBalances(state);
+  const bal = computeBalances(state, { stockMode });
   const cost = feedingCosts(state);
   const load = kgPerBale(feedings);
   const left = Object.fromEntries(remainingBales(purchases, bales).map((x) => [x.purchase.id, x.left]));
@@ -26,17 +26,27 @@ export async function downloadExcel(state, today) {
 
   const sheets = [];
 
+  const counted = stockMode !== "none" && Object.keys(bal.stockShares).length > 0;
   sheets.push(["Saldo", [
-    ["Ägare", "Betalat (kr)", "Ätit (kr)", "Saldo (kr)", "Betalt för hö i lager (kr)"],
-    ...bal.owners.map((x) => [x.owner.name, r0(x.paid), r0(x.cost), r0(x.balance), r0(x.inStock)]),
+    ["Ägare", "Betalat (kr)", "Ätit av öppnade balar (kr)", "Andel av lager (kr)", "Kostnad totalt (kr)", "Saldo (kr)"],
+    ...bal.owners.map((x) => [x.owner.name, r0(x.paid), r0(x.cost), r0(x.stockCost), r0(x.cost + x.stockCost), r0(x.balance)]),
     [],
-    ["Saldo: + = har till godo, − = är skyldig. Bara balar som det har utfodrats från räknas."],
+    [counted
+      ? "Saldo: + = har till godo, − = är skyldig. Hela inköpet räknas direkt; höet i lager delas lika per häst tills balarna används."
+      : "Saldo: + = har till godo, − = är skyldig. Bara balar som det har utfodrats från räknas."],
     ["Hö i lager totalt (kr)", r0(bal.stockValue)],
     [],
     ["Att swisha", "", "", ""],
     ["Från", "Till", "Belopp (kr)", "Swish-nummer"],
     ...bal.transfers.map((t) => [t.from.name, t.to.name, r0(t.amount), t.to.phone || ""]),
-  ], [22, 14, 14, 14, 24]]);
+    [],
+    ["Kostnad per häst", "", "", ""],
+    ["Häst", "Ägare", "Ätit (kr)", "Andel av lager (kr)", "Totalt (kr)"],
+    ...horses.map((h) => {
+      const e = bal.costByHorse[h.id] || 0, st = bal.stockByHorse[h.id] || 0;
+      return [h.name, ownerName(h.owner_id), r0(e), r0(st), r0(e + st)];
+    }),
+  ], [22, 14, 24, 18, 18, 12]]);
 
   // Kostnad per häst och månad
   const monthly = {};
