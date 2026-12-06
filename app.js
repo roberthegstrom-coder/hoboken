@@ -654,12 +654,28 @@ function renderInstallningar() {
       </div>
       <button class="full" id="hAdd" style="margin-top:10px">Lägg till häst</button>
     </div>
+    <div class="card" id="installCard">
+      <h2>Installera på datorn eller mobilen</h2>
+      ${matchMedia("(display-mode: standalone)").matches
+        ? `<p class="muted" style="margin:0">Höboken är installerad och körs som ett eget program.</p>`
+        : window.hbInstallPrompt
+          ? `<p class="muted" style="margin-top:0">Få Höboken som ett eget program med ikon, utan adressfält.</p><button class="full" id="installBtn">Installera Höboken</button>`
+          : `<p class="muted" style="margin:0">I Edge eller Chrome på Windows: klicka på installera-ikonen till höger i adressfältet, eller menyn ⋯ → Appar → Installera Höboken. På iPhone: Dela → Lägg till på hemskärmen.</p>`}
+    </div>
     <div class="card">
       <h2>Stallkod</h2>
       <p class="muted" style="margin-top:0">Bara de som har stallkoden kan se och ändra. Ge koden bara till stallet.</p>
       <button class="ghost full" id="forget">Glöm koden på den här mobilen</button>
     </div>`;
 
+  $("#installBtn")?.addEventListener("click", async () => {
+    const p = window.hbInstallPrompt;
+    if (!p) return;
+    p.prompt();
+    await p.userChoice.catch(() => {});
+    window.hbInstallPrompt = null;
+    render();
+  });
   $("#forget").addEventListener("click", (e) => {
     if (!confirmClick(e.target, "Säker? Tryck igen")) return;
     try { localStorage.removeItem(CODE_KEY); } catch {}
@@ -706,6 +722,7 @@ function render() {
   pages[tab]();
 }
 window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); });
+window.addEventListener("hb-installable", () => { if (current() === "installningar") render(); });
 
 // Hämta om när man kommer tillbaka till appen (någon annan kan ha loggat)
 document.addEventListener("visibilitychange", async () => {

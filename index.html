@@ -5,7 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#2d4a3e">
 <title>Höboken</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌾</text></svg>">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Höboken">
 <style>
   :root {
     --bg: #f8f5ee; --card: #fff; --ink: #24211d; --muted: #6f6a62; --line: #e6e1d6;
@@ -116,6 +120,13 @@
   <a href="#installningar" data-tab="installningar"><span class="ico">⚙️</span>Hästar</a>
 </nav>
 <div id="toast"></div>
+<script>
+  // Installera som program (Windows/Android). Webbläsaren ger en "installera"-händelse som appen kan använda.
+  window.hbInstallPrompt = null;
+  window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); window.hbInstallPrompt = e; window.dispatchEvent(new Event("hb-installable")); });
+  window.addEventListener("appinstalled", () => { window.hbInstallPrompt = null; window.dispatchEvent(new Event("hb-installable")); });
+  if ("serviceWorker" in navigator) window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+</script>
 <script type="module" src="app.js"></script>
 </body>
 </html>
