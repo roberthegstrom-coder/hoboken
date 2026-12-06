@@ -126,7 +126,20 @@
   window.hbInstallPrompt = null;
   window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); window.hbInstallPrompt = e; window.dispatchEvent(new Event("hb-installable")); });
   window.addEventListener("appinstalled", () => { window.hbInstallPrompt = null; window.dispatchEvent(new Event("hb-installable")); });
-  if ("serviceWorker" in navigator) window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+  if ("serviceWorker" in navigator) window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((r) => r.update()).catch(() => {});
+    // När en ny version tagit över: ladda om en gång så att den syns direkt
+    // (bara vid uppdatering – inte första gången appen öppnas, och inte mitt i att man skriver)
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!hadController || reloaded) return;
+      const busy = document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
+      if (busy) return;
+      reloaded = true;
+      location.reload();
+    });
+  });
 </script>
 <script type="module" src="app.js"></script>
 </body>
