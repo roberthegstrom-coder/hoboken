@@ -6,7 +6,14 @@ import {
   computeBalances, remainingBales, recentConsumption,
 } from "./calc.js";
 
-const db = createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { persistSession: false } });
+// Stallkoden skickas med varje anrop; databasen släpper bara igenom rätt kod.
+const CODE_KEY = "hb_stall_code";
+const savedCode = () => { try { return localStorage.getItem(CODE_KEY) || ""; } catch { return ""; } };
+const makeClient = (code) => createClient(SUPABASE_URL, SUPABASE_KEY, {
+  auth: { persistSession: false },
+  global: { headers: { "x-stall-code": code } },
+});
+let db = makeClient(savedCode());
 const app = document.getElementById("app");
 
 // ---------- hjälpare ----------
@@ -638,8 +645,19 @@ function renderInstallningar() {
       </div>
       <button class="full" id="hAdd" style="margin-top:10px">Lägg till häst</button>
     </div>
-    <p class="muted" style="text-align:center">Alla med länken kan se och ändra. Dela den bara med stallet.</p>`;
+    <div class="card">
+      <h2>Stallkod</h2>
+      <p class="muted" style="margin-top:0">Bara de som har stallkoden kan se och ändra. Ge koden bara till stallet.</p>
+      <button class="ghost full" id="forget">Glöm koden på den här mobilen</button>
+    </div>`;
 
+  $("#forget").addEventListener("click", (e) => {
+    if (!confirmClick(e.target, "Säker? Tryck igen")) return;
+    try { localStorage.removeItem(CODE_KEY); } catch {}
+    db = makeClient("");
+    state.loaded = false;
+    showCodeScreen();
+  });
   $("#oAdd").addEventListener("click", () => {
     const name = $("#oName").value.trim();
     if (!name) return toast("Skriv ett namn");
@@ -687,7 +705,52 @@ document.addEventListener("visibilitychange", async () => {
   try { await load(); render(); } catch {}
 });
 
-load().then(render).catch((e) => {
-  console.error(e);
-  app.innerHTML = `<div class="center"><p>Kunde inte ladda datan.</p><p class="muted">${esc(friendlyError(e))}</p><button onclick="location.reload()">Försök igen</button></div>`;
-});
+async function codeOk(client) {
+  const { data, error } = await client.rpc("hb_code_ok");
+  if (error) throw error;
+  return data === true;
+}
+
+function showCodeScreen(msg = "") {
+  document.getElementById("tabs").style.display = "none";
+  app.innerHTML = `
+    <div class="card" style="margin-top:40px;text-align:center">
+      <div style="font-size:42px">🌾</div>
+      <h1 style="margin:6px 0 4px">Höboken</h1>
+      <p class="muted">Skriv in stallkoden. Mobilen kommer ihåg den.</p>
+      <input id="codeIn" inputmode="numeric" autocomplete="off" placeholder="Stallkod" style="text-align:center;font-size:22px;letter-spacing:.2em;margin-top:8px">
+      ${msg ? `<div class="msg err">${esc(msg)}</div>` : ""}
+      <button class="full" id="codeBtn" style="margin-top:12px">Öppna</button>
+    </div>`;
+  const go = async () => {
+    const code = $("#codeIn").value.trim();
+    if (!code) return;
+    $("#codeBtn").disabled = true;
+    try {
+      const client = makeClient(code);
+      if (!(await codeOk(client))) return showCodeScreen("Fel kod, försök igen.");
+      try { localStorage.setItem(CODE_KEY, code); } catch {}
+      db = client;
+      await start();
+    } catch (e) {
+      showCodeScreen(friendlyError(e));
+    }
+  };
+  $("#codeBtn").addEventListener("click", go);
+  $("#codeIn").addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  $("#codeIn").focus();
+}
+
+async function start() {
+  try {
+    if (!savedCode() || !(await codeOk(db))) return showCodeScreen(savedCode() ? "Stallkoden har ändrats. Skriv in den nya." : "");
+    await load();
+    document.getElementById("tabs").style.display = "";
+    render();
+  } catch (e) {
+    console.error(e);
+    app.innerHTML = `<div class="center"><p>Kunde inte ladda datan.</p><p class="muted">${esc(friendlyError(e))}</p><button onclick="location.reload()">Försök igen</button></div>`;
+  }
+}
+
+start();
