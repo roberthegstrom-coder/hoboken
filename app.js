@@ -537,22 +537,24 @@ function renderSaldo() {
   const recent = recentConsumption(state.feedings, today(), 7);
   const maxRecent = Math.max(1, ...Object.values(recent));
   const actHorses = activeHorses();
-  const horseCosts = state.horses
-    .map((h) => ({ h, eaten: r.costByHorse[h.id] || 0, stock: r.stockByHorse[h.id] || 0 }))
-    .filter((x) => x.eaten + x.stock > 0.5);
-  const pct = (x) => `${Math.round(x * 100)} %`;
-  const stockShareTxt = Object.entries(r.stockShares)
-    .map(([id, sh]) => `${esc(state.horses.find((h) => h.id === id)?.name || "?")} ${pct(sh)}`).join(", ");
+  const horseCosts = state.horses.map((h) => ({ h, c: r.costByHorse[h.id] || 0 })).filter((x) => x.c > 0.5);
+  // Lager per inköp: öppnade men oanvända balar räknas också som lager
+  const used = {};
+  const load = kgPerBale(state.feedings);
+  for (const b of state.bales) if (load[b.id] > 0) used[b.purchase_id] = (used[b.purchase_id] ?? 0) + 1;
+  const stockRows = state.purchases
+    .map((p) => ({ p, n: Math.max(0, Number(p.bale_count) - (used[p.id] ?? 0)) }))
+    .filter((x) => x.n > 0)
+    .sort((a, b) => a.p.date.localeCompare(b.p.date));
   app.innerHTML = `
-    ${header("Saldo", "Hela inköpet räknas direkt – lagret delas efter vad hästarna ätit")}
+    ${header("Saldo", "Kostnaden fördelas efter vad hästarna ätit av varje bal")}
     <div class="card">
       <table>
-        <tr><th>Ägare</th><th class="num">Betalat</th><th class="num">Kostnad</th><th class="num">Saldo</th></tr>
-        ${r.owners.map((x) => `<tr><td>${esc(x.owner.name)}${x.cost + x.stockCost > 0.5 ? `<div class="muted" style="font-size:12px">ätit ${kr(x.cost)} · lager ${kr(x.stockCost)}</div>` : ""}</td>
-          <td class="num">${kr(x.paid)}</td><td class="num">${kr(x.cost + x.stockCost)}</td>
+        <tr><th>Ägare</th><th class="num">Betalat</th><th class="num">Ätit</th><th class="num">Saldo</th></tr>
+        ${r.owners.map((x) => `<tr><td>${esc(x.owner.name)}</td><td class="num">${kr(x.paid)}</td><td class="num">${kr(x.cost)}</td>
           <td class="num ${x.balance > 0.5 ? "pos" : x.balance < -0.5 ? "neg" : ""}">${x.balance > 0.5 ? "+" : ""}${kr(x.balance)}</td></tr>`).join("")}
       </table>
-      <p class="muted" style="margin:10px 0 0">+ = har till godo, − = är skyldig. Kostnad = det hästarna ätit av öppnade balar (exakt) + en andel av höet i lager.</p>
+      <p class="muted" style="margin:10px 0 0">+ = har till godo, − = är skyldig. Bara balar som det har utfodrats från räknas – höet i lager står för sig nedan.</p>
     </div>
     <div class="card">
       <h2>Att swisha</h2>
@@ -561,18 +563,19 @@ function renderSaldo() {
     </div>
     <div class="card">
       <div class="row" style="justify-content:space-between"><h2 style="margin:0">Hö i lager</h2><b style="flex:0 0 auto;font-size:20px">${kr(r.stockValue)}</b></div>
-      <div class="muted" style="margin-top:4px">${stock} oöppnade balar${left.length ? ": " + left.map((x) => `${esc(x.purchase.note || "Inköp")} ${dateShort(x.purchase.date)} ${x.left} st`).join(" · ") : ""}</div>
-      ${r.stockValue > 0.5 ? `<p class="muted" style="margin:8px 0 0">${stockShareTxt
-        ? `Delas just nu ${r.stockByKg ? "efter vad hästarna ätit hittills" : "lika per häst (inget är loggat än)"}: ${stockShareTxt}. När balarna används räknas de exakt i stället.`
-        : "Fördelas när det finns hästar inlagda."}</p>` : ""}
+      <div class="muted" style="margin:2px 0 8px">${stock} oöppnade balar${stockRows.reduce((s, x) => s + x.n, 0) > stock ? " + öppnade men oanvända" : ""}</div>
+      ${stockRows.length ? `<table>
+        <tr><th>Inköp</th><th class="num">Balar</th><th class="num">Värde</th></tr>
+        ${stockRows.map((x) => `<tr><td>${esc(x.p.note || "Inköp")} ${dateShort(x.p.date)}<div class="muted" style="font-size:12px">betalt av ${esc(ownerName(x.p.payer_id))} · ${kr(balePrice(x.p))}/bal</div></td>
+          <td class="num">${x.n}</td><td class="num">${kr(x.n * balePrice(x.p))}</td></tr>`).join("")}
+      </table>
+      <p class="muted" style="margin:8px 0 0">Räknas in i saldot när balarna börjar användas.</p>` : `<p class="muted" style="margin:0">Inget hö i lager.</p>`}
     </div>
     ${actHorses.length ? `<div class="card">
       <h2>Förbrukning senaste 7 dagarna</h2>
       ${actHorses.map((h) => `<div style="margin:8px 0"><div class="row"><span>${esc(h.name)} <span class="muted">${esc(ownerName(h.owner_id))}</span></span><span style="flex:0 0 auto">${kgTxt(recent[h.id] || 0)}</span></div><div class="bar"><i style="width:${((recent[h.id] || 0) / maxRecent) * 100}%"></i></div></div>`).join("")}
     </div>` : ""}
-    ${horseCosts.length ? `<div class="card"><h2>Kostnad per häst</h2><table>
-      <tr><th>Häst</th><th class="num">Ätit</th><th class="num">Lager</th><th class="num">Totalt</th></tr>
-      ${horseCosts.map((x) => `<tr><td>${esc(x.h.name)} <span class="muted">${esc(ownerName(x.h.owner_id))}</span></td><td class="num">${kr(x.eaten)}</td><td class="num">${kr(x.stock)}</td><td class="num">${kr(x.eaten + x.stock)}</td></tr>`).join("")}</table></div>` : ""}
+    ${horseCosts.length ? `<div class="card"><h2>Kostnad per häst</h2><table>${horseCosts.map((x) => `<tr><td>${esc(x.h.name)} <span class="muted">${esc(ownerName(x.h.owner_id))}</span></td><td class="num">${kr(x.c)}</td></tr>`).join("")}</table></div>` : ""}
     ${excelCard()}`;
   bindExcel();
 }

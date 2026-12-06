@@ -44,13 +44,13 @@ export function balePrice(purchase) {
 
 /**
  * Saldo per ägare.
- * - Använda balar: varje bals pris fördelas på hästarna efter deras andel av loggade kg på balen (exakt).
- * - Lager (oöppnade + öppnade men oanvända balar): räknas direkt. Lagrets värde delas på hästarna efter
- *   deras andel av allt som ätits hittills (lika per aktiv häst om inget är loggat än). När balarna sedan
- *   används flyttas de från "lager" till exakt fördelning.
- * Betalaren krediteras hela inköpet, så summan av alla saldon blir 0.
+ * - Använda balar: varje bals pris fördelas på hästarna efter deras andel av loggade kg på balen (exakt),
+ *   och betalaren krediteras balens pris. Summan av alla saldon blir 0.
+ * - Lager (oöppnade + öppnade men oanvända balar) visas som värde per betalare (inStock / stockValue).
+ *   Med allocateStock: true räknas lagret in direkt och delas efter vad hästarna ätit hittills
+ *   (används inte i appen just nu, men finns kvar om stallet vill byta).
  */
-export function computeBalances({ owners, horses, purchases, bales, feedings }) {
+export function computeBalances({ owners, horses, purchases, bales, feedings }, { allocateStock = false } = {}) {
   const horseById = Object.fromEntries(horses.map((h) => [h.id, h]));
   const purchaseById = Object.fromEntries(purchases.map((p) => [p.id, p]));
 
@@ -107,7 +107,7 @@ export function computeBalances({ owners, horses, purchases, bales, feedings }) 
     const act = horses.filter((h) => h.active !== false);
     for (const h of act) shares[h.id] = 1 / act.length;
   }
-  const stockAllocated = stockValue > 0 && Object.keys(shares).length > 0;
+  const stockAllocated = allocateStock && stockValue > 0 && Object.keys(shares).length > 0;
   if (stockAllocated) {
     for (const p of purchases) {
       const unused = Math.max(0, num(p.bale_count) - (usedBalesByPurchase[p.id] ?? 0));
