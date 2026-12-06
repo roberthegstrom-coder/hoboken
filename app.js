@@ -542,19 +542,23 @@ function renderSaldo() {
   const used = {};
   const load = kgPerBale(state.feedings);
   for (const b of state.bales) if (load[b.id] > 0) used[b.purchase_id] = (used[b.purchase_id] ?? 0) + 1;
+  const stockBales = {};
   const stockRows = state.purchases
     .map((p) => ({ p, n: Math.max(0, Number(p.bale_count) - (used[p.id] ?? 0)) }))
     .filter((x) => x.n > 0)
     .sort((a, b) => a.p.date.localeCompare(b.p.date));
+  for (const x of stockRows) stockBales[x.p.payer_id] = (stockBales[x.p.payer_id] ?? 0) + x.n;
   app.innerHTML = `
     ${header("Saldo", "Kostnaden fördelas efter vad hästarna ätit av varje bal")}
     <div class="card">
       <table>
-        <tr><th>Ägare</th><th class="num">Betalat</th><th class="num">Ätit</th><th class="num">Saldo</th></tr>
+        <tr><th>Ägare</th><th class="num">Betalat</th><th class="num">Ätit</th><th class="num">Saldo</th><th class="num">I lager</th></tr>
         ${r.owners.map((x) => `<tr><td>${esc(x.owner.name)}</td><td class="num">${kr(x.paid)}</td><td class="num">${kr(x.cost)}</td>
-          <td class="num ${x.balance > 0.5 ? "pos" : x.balance < -0.5 ? "neg" : ""}">${x.balance > 0.5 ? "+" : ""}${kr(x.balance)}</td></tr>`).join("")}
+          <td class="num ${x.balance > 0.5 ? "pos" : x.balance < -0.5 ? "neg" : ""}">${x.balance > 0.5 ? "+" : ""}${kr(x.balance)}</td>
+          <td class="num">${kr(x.inStock)}<div class="muted" style="font-size:12px">${nf.format(stockBales[x.owner.id] || 0)} bal${(stockBales[x.owner.id] || 0) === 1 ? "" : "ar"}</div></td></tr>`).join("")}
+        <tr><td><b>Totalt</b></td><td class="num"><b>${kr(r.owners.reduce((s, x) => s + x.paid, 0))}</b></td><td class="num"><b>${kr(r.owners.reduce((s, x) => s + x.cost, 0))}</b></td><td></td><td class="num"><b>${kr(r.stockValue)}</b></td></tr>
       </table>
-      <p class="muted" style="margin:10px 0 0">+ = har till godo, − = är skyldig. Bara balar som det har utfodrats från räknas – höet i lager står för sig nedan.</p>
+      <p class="muted" style="margin:10px 0 0">+ = har till godo, − = är skyldig. <b>I lager</b> = hö som ägaren har betalat men som inte börjat användas än. Det räknas in i saldot när balarna används.</p>
     </div>
     <div class="card">
       <h2>Att swisha</h2>
